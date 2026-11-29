@@ -1,0 +1,10 @@
+{
+  "name": "centrodiaevo",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PWA de registro e exportação de evoluções diárias para Centro Dia",
+  "dependencies": {
+    "@vercel/blob": "2.9.0"
+  }
+}

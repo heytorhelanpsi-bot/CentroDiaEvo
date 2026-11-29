@@ -6,7 +6,8 @@
 
 /* ---------------------------- Constantes ---------------------------- */
 const STORE_KEY = 'centrodiaevo:v1';
-const APP_VERSION = '1.0.0';
+const SYNC_KEY = 'centrodiaevo:sync';
+const APP_VERSION = '1.1.0';
 
 const DIAS = [
   { v: 1, s: 'Seg', l: 'Segunda' },
@@ -17,7 +18,8 @@ const DIAS = [
 ];
 const DIA_NOMES = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
 const MESES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
-const TURNOS = { manha: 'Manhã', tarde: 'Tarde', integral: 'Integral' };
+const TURNOS = { manha: 'Manhã', tarde: 'Tarde' };
+const HORARIOS = { manha: '8h às 11h30', tarde: '13h às 16h30' };
 const STATUS = {
   pendente: 'Pendente',
   presente: 'Presente',
@@ -55,6 +57,12 @@ const P = {
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
   spark: '<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
   phone: '<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/>',
+  cloud: '<path d="M17.5 19H7a5 5 0 1 1 1.2-9.86A6 6 0 0 1 19.5 11a4 4 0 0 1-2 8z"/>',
+  cloudOff: '<path d="m2 2 20 20"/><path d="M5.8 9.6A5 5 0 0 0 7 19h10.5c.4 0 .8-.06 1.17-.17"/><path d="M21.3 16.3A4 4 0 0 0 19.5 11a6 6 0 0 0-8.9-4.6"/>',
+  refresh: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
 };
 function ic(name, size = 20, sw = 2) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name]}</svg>`;
@@ -125,33 +133,47 @@ function toast(msg) {
 }
 
 /* ---------------------------- Persistência ---------------------------- */
+const agoraISO = () => new Date().toISOString();
+
 function defaults() {
   return {
-    version: 1,
+    version: 2,
     assistidos: [],
-    config: { atividades: [...DEFAULT_ATIVIDADES], marcadores: [...DEFAULT_MARCADORES] },
+    config: { atividades: [...DEFAULT_ATIVIDADES], marcadores: [...DEFAULT_MARCADORES], updatedAt: '' },
     evolucoes: {},
+    removidos: {}, // "a:<id>" / "e:<chave>" → data da exclusão (para sincronizar exclusões)
   };
+}
+/** Normaliza qualquer versão dos dados (local, backup ou nuvem) para o formato atual. */
+function normalizaDB(d) {
+  const base = defaults();
+  const out = {
+    ...base,
+    config: { ...base.config, ...((d && d.config) || {}) },
+    assistidos: Array.isArray(d && d.assistidos) ? d.assistidos : [],
+    evolucoes: d && d.evolucoes && typeof d.evolucoes === 'object' ? d.evolucoes : {},
+    removidos: d && d.removidos && typeof d.removidos === 'object' ? d.removidos : {},
+  };
+  out.assistidos = out.assistidos.map((a) => {
+    const x = { ...a };
+    if (!Array.isArray(x.cids)) x.cids = [];
+    if (!Array.isArray(x.dias)) x.dias = [];
+    // O serviço não oferece período integral: migra para Manhã e sinaliza para revisão
+    if (x.turno !== 'manha' && x.turno !== 'tarde') { x.turno = 'manha'; x.revisarTurno = true; }
+    if (!x.updatedAt) x.updatedAt = x.criadoEm || '';
+    return x;
+  });
+  return out;
 }
 function load() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const d = JSON.parse(raw);
-      const base = defaults();
-      return {
-        ...base,
-        ...d,
-        config: { ...base.config, ...(d.config || {}) },
-        assistidos: Array.isArray(d.assistidos) ? d.assistidos : [],
-        evolucoes: d.evolucoes && typeof d.evolucoes === 'object' ? d.evolucoes : {},
-      };
-    }
+    if (raw) return normalizaDB(JSON.parse(raw));
   } catch (e) { console.warn('Falha ao carregar dados', e); }
   return defaults();
 }
 let db = load();
-function save() {
+function persist() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(db));
     return true;
@@ -160,6 +182,14 @@ function save() {
     return false;
   }
 }
+/** Salva localmente e agenda o envio para a nuvem (se a sincronização estiver ativa). */
+function save() {
+  const ok = persist();
+  if (ok) Sync.agendar();
+  return ok;
+}
+function marcaRemovido(chave) { db.removidos[chave] = agoraISO(); }
+function tocaConfig() { db.config.updatedAt = agoraISO(); }
 // Pede ao navegador armazenamento persistente (evita limpeza automática)
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
@@ -171,7 +201,7 @@ const sortNome = (a, b) => a.nome.localeCompare(b.nome, 'pt-BR');
 function assistidosDoTurno(date, turno) {
   const w = weekday(date);
   return db.assistidos
-    .filter((a) => (a.dias || []).includes(w) && (a.turno === turno || a.turno === 'integral'))
+    .filter((a) => (a.dias || []).includes(w) && a.turno === turno)
     .sort(sortNome);
 }
 
@@ -268,6 +298,7 @@ function viewHome() {
         <h1 class="h1">Atendimentos</h1>
         <p class="sub">${esc(formatLong(state.date))}${isHoje ? ' · hoje' : ''}</p>
       </div>
+      ${syncPillHTML()}
     </header>
     <div class="controls">
       <div class="date-pill">
@@ -283,6 +314,7 @@ function viewHome() {
       </div>
       ${!ehAgora ? `<button class="now-btn" data-act="agora">Agora</button>` : ''}
     </div>
+    <p class="turno-hint">${ic(state.turno === 'manha' ? 'sun' : 'sunset', 14)}Turno da ${TURNOS[state.turno].toLowerCase()} · ${HORARIOS[state.turno]}</p>
     ${corpo}`;
 }
 
@@ -296,7 +328,7 @@ function cardAssistido(a) {
       ${cornerIco ? `<span class="corner">${ic(cornerIco, 14, 3)}</span>` : ''}
       ${avatarHTML(a)}
       <div class="name">${esc(a.nome)}</div>
-      ${id !== null ? `<div class="meta">${id} anos${a.turno === 'integral' ? ' · Integral' : ''}</div>` : a.turno === 'integral' ? '<div class="meta">Integral</div>' : ''}
+      ${id !== null || (a.cids && a.cids.length) ? `<div class="meta">${[id !== null ? `${id} anos` : '', (a.cids || []).slice(0, 2).map((c) => esc(c.c)).join(', ')].filter(Boolean).join(' · ')}</div>` : ''}
       <span class="pill st-${st}">${STATUS[st]}</span>
     </button>`;
 }
@@ -348,7 +380,7 @@ function renderEvoBody() {
   const a = getAssistido(draft.assistidoId);
 
   body.innerHTML = `
-    ${a && a.obs ? `<div class="note">${ic('alert', 16)}<span>${esc(a.obs)}</span></div>` : ''}
+    ${a && ((a.cids && a.cids.length) || a.obs) ? `<div class="note">${ic('alert', 16)}<span>${(a.cids || []).map((c) => `<b>${esc(c.c)}</b> ${esc(c.d)}`).join(' · ')}${a.cids && a.cids.length && a.obs ? '<br>' : ''}${esc(a.obs || '')}</span></div>` : ''}
     <h3 class="section-title">Frequência</h3>
     <div class="seg seg-lg" role="group" aria-label="Frequência">
       <button class="s-presente" data-act="evo-status" data-s="presente" aria-pressed="${st === 'presente'}">${ic('check', 16, 2.6)}Presente</button>
@@ -419,9 +451,11 @@ function salvarEvolucao() {
     marcadores: presente ? draft.marcadores.slice() : [],
     atividades: presente ? Object.entries(draft.atividades).filter(([, l]) => l).map(([nome, nivel]) => ({ nome, nivel })) : [],
     obs: draft.obs.trim(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: agoraISO(),
   };
-  db.evolucoes[evoKey(state.date, state.turno, draft.assistidoId)] = reg;
+  const chave = evoKey(state.date, state.turno, draft.assistidoId);
+  db.evolucoes[chave] = reg;
+  delete db.removidos['e:' + chave];
   if (!save()) return;
   closeSheet();
   render();
@@ -430,9 +464,13 @@ function salvarEvolucao() {
 }
 
 /* ============================ ASSISTIDOS ============================ */
+function filtraAssistidos(busca) {
+  const q = normaliza(busca.trim());
+  return db.assistidos.filter((a) => !q || normaliza(a.nome).includes(q) || normaliza(a.obs || '').includes(q) ||
+    (a.cids || []).some((c) => normaliza(c.c).includes(q) || normaliza(c.d).includes(q))).sort(sortNome);
+}
 function viewAssistidos() {
-  const q = normaliza(state.busca.trim());
-  const lista = db.assistidos.filter((a) => !q || normaliza(a.nome).includes(q) || normaliza(a.obs || '').includes(q)).sort(sortNome);
+  const lista = filtraAssistidos(state.busca);
   return `
     <header class="page-head">
       <div><p class="eyebrow">Cadastro e gestão</p><h1 class="h1">Assistidos</h1>
@@ -440,7 +478,7 @@ function viewAssistidos() {
     </header>
     ${db.assistidos.length ? `
       <div class="search">${ic('search', 18)}
-        <input class="input" id="busca" type="search" placeholder="Buscar por nome ou observação" value="${esc(state.busca)}" autocomplete="off" />
+        <input class="input" id="busca" type="search" placeholder="Buscar por nome, CID ou observação" value="${esc(state.busca)}" autocomplete="off" />
       </div>
       <div id="lista-assistidos">${listaAssistidosHTML(lista)}</div>`
     : emptyState('users', 'Comece cadastrando', 'Toque no botão + para adicionar o primeiro assistido do Centro Dia.', '<button class="btn btn-primary" data-act="novo-assistido">' + ic('plus', 18) + 'Novo assistido</button>')}`;
@@ -456,6 +494,8 @@ function listaAssistidosHTML(lista) {
         <div class="row-sub">
           <span class="mini-days">${DIAS.map((d) => `<span class="${(a.dias || []).includes(d.v) ? 'on' : ''}">${d.s[0]}</span>`).join('')}</span>
           <span>${TURNOS[a.turno] || ''}</span>${id !== null ? `<span>· ${id} anos</span>` : ''}
+          ${(a.cids || []).length ? `<span>· ${a.cids.map((c) => esc(c.c)).join(', ')}</span>` : ''}
+          ${a.revisarTurno ? `<span class="badge-warn">Revisar turno</span>` : ''}
         </div>
       </div>
       <span class="chev">${ic('chevR', 18)}</span>
@@ -466,7 +506,9 @@ function listaAssistidosHTML(lista) {
 let form = null;
 function abrirFormAssistido(id) {
   const a = id ? getAssistido(id) : null;
-  form = a ? clone(a) : { id: null, nome: '', nascimento: '', obs: '', dias: [], turno: 'manha', foto: '' };
+  form = a ? clone(a) : { id: null, nome: '', nascimento: '', obs: '', cids: [], dias: [], turno: 'manha', foto: '' };
+  if (!Array.isArray(form.cids)) form.cids = [];
+  Cid.carregar(); // pré-carrega a tabela CID-10 em segundo plano
   openSheet(`
     <div class="sheet-grab"></div>
     <div class="sheet-head">
@@ -502,8 +544,18 @@ function formAssistidoHTML() {
       <p class="hint" id="f-idade">${id !== null ? `${id} anos` : 'Opcional'}</p>
     </div>
     <div class="field">
-      <label class="label" for="f-obs">Observações gerais / diagnóstico</label>
-      <textarea class="textarea" id="f-obs" data-fbind="obs" placeholder="Opcional. Ex.: TEA nível 2, alergia a lactose.">${esc(form.obs)}</textarea>
+      <label class="label" for="f-cid">Diagnóstico (CID-10)</label>
+      <div id="f-cids">${cidChipsHTML()}</div>
+      <div class="cid-search">
+        ${ic('search', 18)}
+        <input class="input" id="f-cid" type="search" placeholder="Buscar por código (F84) ou nome (autismo)" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="f-cid-hint" />
+        <div class="cid-results" id="f-cid-res" role="listbox" hidden></div>
+      </div>
+      <p class="hint" id="f-cid-hint">Tabela oficial CID-10 (DATASUS) disponível offline. Códigos do DSM-5-TR ou CID-11 podem ser incluídos como texto livre.</p>
+    </div>
+    <div class="field">
+      <label class="label" for="f-obs">Observações gerais</label>
+      <textarea class="textarea" id="f-obs" data-fbind="obs" placeholder="Opcional. Ex.: nível de suporte, alergias, medicações em uso.">${esc(form.obs)}</textarea>
     </div>
     <div class="field">
       <span class="label">Dias que frequenta <span class="req">*</span></span>
@@ -513,9 +565,10 @@ function formAssistidoHTML() {
     </div>
     <div class="field">
       <span class="label">Turno <span class="req">*</span></span>
-      <div class="seg" role="group" aria-label="Turno" id="f-turno">
-        ${Object.entries(TURNOS).map(([k, l]) => `<button data-act="f-turno" data-v="${k}" aria-pressed="${form.turno === k}">${l}</button>`).join('')}
+      <div class="seg seg-lg seg-2l" role="group" aria-label="Turno" id="f-turno">
+        ${Object.entries(TURNOS).map(([k, l]) => `<button data-act="f-turno" data-v="${k}" aria-pressed="${form.turno === k}"><span>${l}</span><small>${HORARIOS[k]}</small></button>`).join('')}
       </div>
+      ${form.revisarTurno ? `<p class="hint" style="color:var(--warn)">Este cadastro estava como "Integral", opção que não é mais oferecida. Confirme o turno correto e salve.</p>` : ''}
     </div>
     <div class="spacer"></div>`;
 }
@@ -525,7 +578,8 @@ function salvarAssistido() {
   if (!form.dias.length) { toast('Selecione ao menos um dia da semana.'); return; }
   const dup = db.assistidos.find((a) => a.id !== form.id && normaliza(a.nome) === normaliza(nome));
   if (dup && !confirm(`Já existe um assistido chamado "${dup.nome}". Deseja cadastrar mesmo assim?`)) return;
-  const reg = { ...form, nome, obs: form.obs.trim(), dias: form.dias.slice().sort() };
+  const reg = { ...form, nome, obs: form.obs.trim(), dias: form.dias.slice().sort(), updatedAt: agoraISO() };
+  delete reg.revisarTurno;
   if (form.id) {
     const i = db.assistidos.findIndex((a) => a.id === form.id);
     db.assistidos[i] = reg;
@@ -545,6 +599,7 @@ function excluirAssistido() {
   if (!a) return;
   if (!confirm(`Excluir "${a.nome}"?\n\nO histórico de evoluções já registrado será mantido para relatórios.`)) return;
   db.assistidos = db.assistidos.filter((x) => x.id !== a.id);
+  marcaRemovido('a:' + a.id);
   save();
   closeSheet();
   render();
@@ -602,11 +657,20 @@ function viewEvolucoes() {
     </header>
 
     <div class="card card-pad">
+      <span class="label">Período</span>
       <div class="date-range">
-        <div class="field"><label class="label" for="rep-de">De</label><input class="input" type="date" id="rep-de" value="${r.de}" /></div>
-        <div class="field mt-0" style="margin-top:0"><label class="label" for="rep-ate">Até</label><input class="input" type="date" id="rep-ate" value="${r.ate}" /></div>
+        <label class="date-box">
+          <span class="date-box-k">De</span>
+          <span class="date-box-v">${ic('calendar', 16)}${formatBR(r.de)}</span>
+          <input type="date" id="rep-de" value="${r.de}" aria-label="Data inicial" />
+        </label>
+        <label class="date-box">
+          <span class="date-box-k">Até</span>
+          <span class="date-box-v">${ic('calendar', 16)}${formatBR(r.ate)}</span>
+          <input type="date" id="rep-ate" value="${r.ate}" aria-label="Data final" />
+        </label>
       </div>
-      <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+      <div class="quick-periods">
         <button class="btn btn-ghost btn-sm" data-act="rep-periodo" data-p="hoje">Hoje</button>
         <button class="btn btn-ghost btn-sm" data-act="rep-periodo" data-p="ontem">Ontem</button>
         <button class="btn btn-ghost btn-sm" data-act="rep-periodo" data-p="semana">Esta semana</button>
@@ -812,30 +876,32 @@ function viewConfig() {
   return `
     <header class="page-head">
       <div><p class="eyebrow">Personalização</p><h1 class="h1">Configurações</h1>
-      <p class="sub">Atividades, marcadores e dados</p></div>
+      <p class="sub">Sincronização, atividades e dados</p></div>
+      ${syncPillHTML()}
     </header>
+    ${syncSectionHTML()}
     ${lista('atividades', 'Atividades do Centro Dia', 'Nenhuma atividade cadastrada.', 'Nova atividade')}
     ${lista('marcadores', 'Marcadores comportamentais', 'Nenhum marcador cadastrado.', 'Novo marcador')}
 
     <h3 class="section-title">Dados e backup</h3>
     <div class="card list">
-      <div class="row"><div class="row-main"><div class="row-title">Armazenamento local</div>
+      <div class="row"><div class="row-main"><div class="row-title">Dados neste aparelho</div>
         <div class="row-sub">${db.assistidos.length} assistidos · ${nEvo} evoluções · funciona offline</div></div></div>
       <button class="row" data-act="backup-exportar">${ic('download', 20)}<div class="row-main"><div class="row-title">Exportar backup</div><div class="row-sub">Arquivo .json com todos os dados</div></div><span class="chev">${ic('chevR', 18)}</span></button>
       <label class="row" style="cursor:pointer;position:relative">${ic('upload', 20)}<div class="row-main"><div class="row-title">Importar backup</div><div class="row-sub">Restaurar a partir de um arquivo .json</div></div><span class="chev">${ic('chevR', 18)}</span>
         <input type="file" accept="application/json,.json" id="backup-file" style="position:absolute;inset:0;opacity:0;cursor:pointer" /></label>
       ${installEvt ? `<button class="row" data-act="instalar">${ic('phone', 20)}<div class="row-main"><div class="row-title">Instalar aplicativo</div><div class="row-sub">Adicionar à tela inicial</div></div><span class="chev">${ic('chevR', 18)}</span></button>` : ''}
       <button class="row" data-act="restaurar-padrao">${ic('settings', 20)}<div class="row-main"><div class="row-title">Restaurar listas padrão</div><div class="row-sub">Atividades e marcadores iniciais</div></div></button>
-      <button class="row" data-act="apagar-tudo" style="color:var(--bad)">${ic('trash', 20)}<div class="row-main"><div class="row-title">Apagar todos os dados</div><div class="row-sub">Remove assistidos e evoluções deste dispositivo</div></div></button>
+      <button class="row" data-act="apagar-tudo" style="color:var(--bad)">${ic('trash', 20)}<div class="row-main"><div class="row-title">Apagar dados deste aparelho</div><div class="row-sub">${Sync.ativo() ? 'Desconecta da equipe e limpa este aparelho (a nuvem é mantida)' : 'Remove assistidos e evoluções deste aparelho'}</div></div></button>
     </div>
-    <p class="hint" style="text-align:center;margin-top:20px">CentroDiaEvo v${APP_VERSION} · Os dados ficam apenas neste dispositivo. Faça backups regularmente.</p>`;
+    <p class="hint" style="text-align:center;margin-top:20px">CentroDiaEvo v${APP_VERSION} · ${Sync.ativo() ? 'Dados criptografados e sincronizados entre os aparelhos da equipe.' : 'Sem sincronização, os dados ficam apenas neste aparelho.'} Faça backups regularmente.</p>`;
 }
 function cfgAdd(tipo, valor) {
   const v = valor.trim().replace(/\s+/g, ' ');
   if (!v) return false;
   if (db.config[tipo].some((x) => normaliza(x) === normaliza(v))) { toast('Este item já existe.'); return false; }
   db.config[tipo].push(v);
-  save(); render();
+  tocaConfig(); save(); render();
   setTimeout(() => $(`form[data-tipo="${tipo}"] input`)?.focus(), 0);
   toast(`"${v}" adicionado`);
   return true;
@@ -844,7 +910,7 @@ function cfgRem(tipo, i) {
   const v = db.config[tipo][i];
   if (!confirm(`Remover "${v}"?\n\nRegistros anteriores que já usam este item não serão alterados.`)) return;
   db.config[tipo].splice(i, 1);
-  save(); render();
+  tocaConfig(); save(); render();
 }
 function exportarBackup() {
   const nome = `centrodiaevo_backup_${todayISO()}.json`;
@@ -856,9 +922,11 @@ async function importarBackup(file) {
   try {
     const d = JSON.parse(await file.text());
     if (!d || !Array.isArray(d.assistidos) || typeof d.evolucoes !== 'object') throw new Error('formato');
-    if (!confirm(`Importar backup com ${d.assistidos.length} assistidos e ${Object.keys(d.evolucoes).length} evoluções?\n\nOs dados atuais deste dispositivo serão substituídos.`)) return;
-    const base = defaults();
-    db = { ...base, assistidos: d.assistidos, evolucoes: d.evolucoes, config: { ...base.config, ...(d.config || {}) } };
+    const msg = Sync.ativo()
+      ? 'Os registros do backup serão combinados com os dados da equipe (o mais recente de cada registro prevalece) e enviados à nuvem.'
+      : 'Os dados atuais deste aparelho serão substituídos.';
+    if (!confirm(`Importar backup com ${d.assistidos.length} assistidos e ${Object.keys(d.evolucoes).length} evoluções?\n\n${msg}`)) return;
+    db = Sync.ativo() ? mesclaDB(db, normalizaDB(d)) : normalizaDB(d);
     save(); state.rep.sel = null; render();
     toast('Backup restaurado');
   } catch (e) { toast('Arquivo de backup inválido.'); }
@@ -927,7 +995,9 @@ document.addEventListener('click', (e) => {
     case 'evo-salvar': salvarEvolucao(); break;
     case 'evo-limpar':
       if (confirm('Apagar este registro de evolução? O card voltará a ficar pendente.')) {
-        delete db.evolucoes[evoKey(state.date, state.turno, draft.assistidoId)];
+        const chave = evoKey(state.date, state.turno, draft.assistidoId);
+        delete db.evolucoes[chave];
+        marcaRemovido('e:' + chave);
         save(); closeSheet(); render(); toast('Registro apagado');
       }
       break;
@@ -950,6 +1020,30 @@ document.addEventListener('click', (e) => {
       $$('#f-turno button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === form.turno));
       break;
     case 'remover-foto': form.foto = ''; refreshForm(); break;
+    case 'cid-add': {
+      const c = el.dataset.c, d = el.dataset.d, f = el.dataset.f;
+      if (!form.cids.some((x) => x.c === c)) form.cids.push({ c, d, f });
+      $('#f-cids').innerHTML = cidChipsHTML();
+      const inp = $('#f-cid'); inp.value = ''; $('#f-cid-res').hidden = true; inp.focus();
+      break;
+    }
+    case 'cid-rem':
+      form.cids = form.cids.filter((x) => x.c !== el.dataset.c);
+      $('#f-cids').innerHTML = cidChipsHTML();
+      break;
+
+    /* Sincronização */
+    case 'sync-agora': Sync.sincronizar({ manual: true }); break;
+    case 'sync-sair':
+      if (confirm('Desconectar este aparelho da equipe?\n\nOs dados continuam salvos neste aparelho e na nuvem, mas este aparelho deixa de receber e enviar atualizações.')) {
+        Sync.desconectar(); render(); toast('Aparelho desconectado');
+      }
+      break;
+    case 'sync-mostrar': {
+      const i = $('#sync-code'); if (i) i.type = i.type === 'password' ? 'text' : 'password';
+      break;
+    }
+    case 'ir-sync': go('config'); setTimeout(() => $('#sync-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50); break;
     case 'salvar-assistido': salvarAssistido(); break;
     case 'excluir-assistido': excluirAssistido(); break;
 
@@ -983,14 +1077,17 @@ document.addEventListener('click', (e) => {
       break;
     case 'restaurar-padrao':
       if (confirm('Restaurar atividades e marcadores para a lista padrão? Itens personalizados serão removidos.')) {
-        db.config = { atividades: [...DEFAULT_ATIVIDADES], marcadores: [...DEFAULT_MARCADORES] };
+        db.config = { atividades: [...DEFAULT_ATIVIDADES], marcadores: [...DEFAULT_MARCADORES], updatedAt: agoraISO() };
         save(); render(); toast('Listas restauradas');
       }
       break;
     case 'apagar-tudo':
-      if (confirm('Apagar TODOS os assistidos, evoluções e configurações deste dispositivo?') &&
-          confirm('Esta ação não pode ser desfeita. Recomendamos exportar um backup antes. Confirmar exclusão?')) {
-        db = defaults(); save(); state.rep = { de: todayISO(), ate: todayISO(), turno: 'ambos', sel: null, texto: '' };
+      if (confirm(Sync.ativo()
+            ? 'Apagar os dados DESTE aparelho e desconectá-lo da equipe?\n\nOs dados da equipe na nuvem NÃO são apagados e voltam ao reconectar.'
+            : 'Apagar TODOS os assistidos, evoluções e configurações deste aparelho?') &&
+          confirm('Esta ação não pode ser desfeita neste aparelho. Recomendamos exportar um backup antes. Confirmar?')) {
+        Sync.desconectar();
+        db = defaults(); persist(); state.rep = { de: todayISO(), ate: todayISO(), turno: 'ambos', sel: null, texto: '' };
         render(); toast('Dados apagados');
       }
       break;
@@ -1010,8 +1107,9 @@ document.addEventListener('input', (e) => {
     if (t.dataset.fbind === 'nascimento') { const id = idade(form.nascimento); $('#f-idade').textContent = id !== null ? `${id} anos` : 'Opcional'; }
   } else if (t.id === 'busca') {
     state.busca = t.value;
-    const q = normaliza(t.value.trim());
-    $('#lista-assistidos').innerHTML = listaAssistidosHTML(db.assistidos.filter((a) => !q || normaliza(a.nome).includes(q) || normaliza(a.obs || '').includes(q)).sort(sortNome));
+    $('#lista-assistidos').innerHTML = listaAssistidosHTML(filtraAssistidos(t.value));
+  } else if (t.id === 'f-cid') {
+    cidBuscar(t.value);
   } else if (t.id === 'rep-texto') {
     state.rep.texto = t.value;
   }
@@ -1027,16 +1125,386 @@ document.addEventListener('change', (e) => {
 });
 
 document.addEventListener('submit', (e) => {
-  const f = e.target.closest('[data-form="cfg-add"]');
+  const f = e.target.closest('[data-form]');
   if (!f) return;
   e.preventDefault();
-  cfgAdd(f.dataset.tipo, f.elements.v.value);
+  if (f.dataset.form === 'cfg-add') cfgAdd(f.dataset.tipo, f.elements.v.value);
+  else if (f.dataset.form === 'sync') Sync.conectarDoFormulario();
+});
+
+// Enter no campo de CID adiciona o primeiro resultado
+document.addEventListener('keydown', (e) => {
+  if (e.target.id === 'f-cid' && e.key === 'Enter') {
+    e.preventDefault();
+    $('#f-cid-res [data-act="cid-add"]')?.click();
+  }
 });
 
 // Abre o calendário nativo ao tocar no seletor de data (quando suportado)
 document.addEventListener('click', (e) => {
-  if (e.target.id === 'home-date' && e.target.showPicker) { try { e.target.showPicker(); } catch (_) {} }
+  if (['home-date', 'rep-de', 'rep-ate'].includes(e.target.id) && e.target.showPicker) { try { e.target.showPicker(); } catch (_) {} }
 });
+
+/* ============================ CID-10 ============================ */
+/** Tabela CID-10 oficial (DATASUS), carregada sob demanda e guardada offline pelo Service Worker. */
+const Cid = {
+  itens: null, idx: null, promessa: null, fonte: '',
+  carregar() {
+    if (this.promessa) return this.promessa;
+    this.promessa = fetch('data/cid10.json')
+      .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then((d) => {
+        this.fonte = d.fonte;
+        this.itens = d.itens;
+        this.idx = d.itens.map(([c, desc]) => normaliza(c.replace('.', '') + ' ' + c + ' ' + desc));
+        return this.itens;
+      })
+      .catch((e) => { this.promessa = null; throw e; });
+    return this.promessa;
+  },
+  buscar(q, max = 30) {
+    const n = normaliza(q.trim());
+    if (!n || !this.itens) return [];
+    const codigo = n.replace(/[\s.,]/g, '').toUpperCase();
+    const ehCodigo = /^[A-Z]\d{0,3}$/.test(codigo);
+    const termos = n.split(/\s+/).filter(Boolean);
+    const out = [];
+    if (ehCodigo) {
+      for (const it of this.itens) {
+        if (it[0].replace('.', '').startsWith(codigo)) { out.push(it); if (out.length >= max) break; }
+      }
+      if (out.length) return out;
+    }
+    const inicio = [], meio = [];
+    for (let i = 0; i < this.itens.length; i++) {
+      const s = this.idx[i];
+      if (termos.every((t) => s.includes(t))) {
+        const desc = normaliza(this.itens[i][1]);
+        (desc.startsWith(termos[0]) ? inicio : meio).push(this.itens[i]);
+        if (inicio.length >= max) break;
+      }
+    }
+    return inicio.concat(meio).slice(0, max);
+  },
+};
+
+function cidChipsHTML() {
+  if (!form || !form.cids.length) return '';
+  return `<div class="cid-chips">${form.cids.map((x) => `
+    <span class="cid-chip"><b>${esc(x.c)}</b><span>${esc(x.d)}</span>${x.f && x.f !== 'CID-10' ? `<i>${esc(x.f)}</i>` : ''}
+      <button type="button" data-act="cid-rem" data-c="${esc(x.c)}" aria-label="Remover ${esc(x.c)}">${ic('x', 14, 2.6)}</button></span>`).join('')}</div>`;
+}
+
+let cidTimer;
+function cidBuscar(q) {
+  clearTimeout(cidTimer);
+  const box = $('#f-cid-res');
+  if (!box) return;
+  if (!q.trim()) { box.hidden = true; box.innerHTML = ''; return; }
+  cidTimer = setTimeout(async () => {
+    try { await Cid.carregar(); }
+    catch (e) {
+      box.hidden = false;
+      box.innerHTML = `<div class="cid-empty">Não foi possível carregar a tabela CID-10. Conecte-se à internet uma vez para baixá-la.</div>${livreHTML(q)}`;
+      return;
+    }
+    if ($('#f-cid')?.value !== q) return;
+    const res = Cid.buscar(q).filter((it) => !form.cids.some((x) => x.c === it[0]));
+    box.hidden = false;
+    box.innerHTML = (res.length
+      ? res.map(([c, d]) => `<button type="button" class="cid-opt" role="option" data-act="cid-add" data-c="${esc(c)}" data-d="${esc(d)}" data-f="CID-10"><b>${esc(c)}</b><span>${esc(d)}</span></button>`).join('')
+      : `<div class="cid-empty">Nenhum código CID-10 encontrado.</div>`) + livreHTML(q);
+  }, 120);
+}
+/** Permite registrar códigos fora da CID-10 (ex.: DSM-5-TR, CID-11) como texto livre. */
+function livreHTML(q) {
+  const t = q.trim().replace(/\s+/g, ' ').slice(0, 120);
+  if (t.length < 2) return '';
+  const m = t.match(/^([A-Za-z0-9][A-Za-z0-9.]{1,9})\s*[-–:]?\s+(.+)$/);
+  const c = m ? m[1].toUpperCase() : t.slice(0, 12);
+  const d = m ? m[2] : t;
+  return `<button type="button" class="cid-opt cid-livre" data-act="cid-add" data-c="${esc(c)}" data-d="${esc(d)}" data-f="Livre">${ic('tag', 16)}<span>Adicionar como texto livre: <b>${esc(t)}</b><small>Use para DSM-5-TR, CID-11 ou outro sistema — ex.: "6A02.0 Autismo sem DI"</small></span></button>`;
+}
+
+/* ========================= Sincronização ========================= */
+/**
+ * Sincroniza os dados entre aparelhos usando um CÓDIGO DA EQUIPE.
+ * - Do código derivamos (PBKDF2-SHA256, 310 mil iterações) uma chave AES-GCM de 256 bits
+ *   e um identificador da equipe. O código nunca sai do aparelho.
+ * - Os dados são criptografados no navegador antes do envio (criptografia ponta a ponta):
+ *   o servidor e o armazenamento só veem texto cifrado.
+ * - Conflitos: cada registro guarda a data da última alteração; vale o mais recente.
+ *   O servidor só aceita a gravação se ninguém tiver gravado antes (controle por ETag).
+ */
+function mesclaDB(local, remoto) {
+  const removidos = { ...remoto.removidos };
+  for (const [k, v] of Object.entries(local.removidos || {})) if (!removidos[k] || v > removidos[k]) removidos[k] = v;
+  const vence = (a, b) => ((a.updatedAt || '') > (b.updatedAt || '') ? a : b); // empate → b (remoto)
+
+  const ass = new Map();
+  for (const a of remoto.assistidos) ass.set(a.id, a);
+  for (const a of local.assistidos) ass.set(a.id, ass.has(a.id) ? vence(a, ass.get(a.id)) : a);
+  const assistidos = [...ass.values()].filter((a) => !(removidos['a:' + a.id] && removidos['a:' + a.id] >= (a.updatedAt || '')));
+
+  const evolucoes = { ...remoto.evolucoes };
+  for (const [k, e] of Object.entries(local.evolucoes)) evolucoes[k] = evolucoes[k] ? vence(e, evolucoes[k]) : e;
+  for (const k of Object.keys(evolucoes)) {
+    const r = removidos['e:' + k];
+    if (r && r >= (evolucoes[k].updatedAt || '')) delete evolucoes[k];
+  }
+  // Limpa marcas de exclusão com mais de 180 dias
+  const limite = new Date(Date.now() - 180 * 864e5).toISOString();
+  for (const k of Object.keys(removidos)) if (removidos[k] < limite) delete removidos[k];
+
+  const config = (local.config.updatedAt || '') > (remoto.config.updatedAt || '') ? local.config : remoto.config;
+  return { ...defaults(), assistidos, evolucoes, config, removidos };
+}
+function assinaturaDB(d) {
+  const ev = {};
+  Object.keys(d.evolucoes).sort().forEach((k) => (ev[k] = d.evolucoes[k]));
+  const rm = {};
+  Object.keys(d.removidos).sort().forEach((k) => (rm[k] = d.removidos[k]));
+  return JSON.stringify([d.assistidos.slice().sort((a, b) => (a.id < b.id ? -1 : 1)), ev, d.config, rm]);
+}
+
+const b64 = {
+  de: (buf) => { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); },
+  para: (str) => Uint8Array.from(atob(str), (c) => c.charCodeAt(0)),
+};
+async function comprime(bytes, modo) {
+  const S = modo === 'c' ? window.CompressionStream : window.DecompressionStream;
+  const stream = new Blob([bytes]).stream().pipeThrough(new S('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+const Sync = {
+  cfg: null,       // { equipe, chave (base64), nome?, ultimo?, etag? }
+  key: null,       // CryptoKey AES-GCM
+  status: 'off',   // off | ok | sincronizando | offline | erro | pendente
+  erro: '',
+  timer: null,
+  emCurso: null,
+  repetir: false,
+
+  ativo() { return !!(this.cfg && this.cfg.equipe); },
+  carregarCfg() {
+    try { this.cfg = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null'); } catch (e) { this.cfg = null; }
+    this.status = this.ativo() ? (this.cfg.pendente ? 'pendente' : 'ok') : 'off';
+  },
+  salvarCfg() { try { localStorage.setItem(SYNC_KEY, JSON.stringify(this.cfg)); } catch (e) {} },
+
+  async derivar(codigo) {
+    const enc = new TextEncoder();
+    const base = await crypto.subtle.importKey('raw', enc.encode(codigo.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
+    const bits = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('centrodiaevo/equipe/v1'), iterations: 310000 }, base, 512));
+    const equipe = [...bits.slice(32)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return { equipe, chave: b64.de(bits.slice(0, 32)) };
+  },
+  async obterChave() {
+    if (!this.key) this.key = await crypto.subtle.importKey('raw', b64.para(this.cfg.chave), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    return this.key;
+  },
+  async cifrar(obj) {
+    let bytes = new TextEncoder().encode(JSON.stringify(obj));
+    const z = !!window.CompressionStream;
+    if (z) bytes = await comprime(bytes, 'c');
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await this.obterChave(), bytes);
+    return { v: 1, iv: b64.de(iv), ct: b64.de(ct), z };
+  },
+  async decifrar(p) {
+    let bytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64.para(p.iv) }, await this.obterChave(), b64.para(p.ct)));
+    if (p.z) bytes = await comprime(bytes, 'd');
+    return JSON.parse(new TextDecoder().decode(bytes));
+  },
+  async api(method, body) {
+    const r = await fetch('api/sync', {
+      method,
+      headers: { 'X-Team': this.cfg.equipe, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+    });
+    const data = await r.json().catch(() => ({}));
+    return { status: r.status, data };
+  },
+
+  setStatus(s, erro = '') {
+    this.status = s; this.erro = erro;
+    $$('[data-sync-pill]').forEach((el) => (el.outerHTML = syncPillHTML()));
+    const st = $('#sync-status'); if (st) st.innerHTML = syncStatusLinha();
+  },
+
+  /** Agenda envio após uma alteração local (agrupa alterações próximas). */
+  agendar() {
+    if (!this.ativo()) return;
+    this.cfg.pendente = true; this.salvarCfg();
+    if (this.status !== 'sincronizando') this.setStatus(navigator.onLine === false ? 'offline' : 'pendente');
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.sincronizar(), 1200);
+  },
+
+  async sincronizar({ manual = false } = {}) {
+    if (!this.ativo()) return;
+    if (this.emCurso) { this.repetir = true; return this.emCurso; }
+    if (navigator.onLine === false) { this.setStatus('offline'); if (manual) toast('Sem conexão. Os dados serão enviados quando a internet voltar.'); return; }
+    this.emCurso = (async () => {
+      this.setStatus('sincronizando');
+      try {
+        for (let tentativa = 0; tentativa < 4; tentativa++) {
+          const g = await this.api('GET');
+          let remoto = null, etag = null;
+          if (g.status === 200) {
+            etag = g.data.etag;
+            try { remoto = normalizaDB(await this.decifrar(g.data.payload)); }
+            catch (e) { throw new Error('codigo'); }
+          } else if (g.status !== 404) throw new Error('servidor');
+
+          const antes = assinaturaDB(db);
+          const mesclado = remoto ? mesclaDB(db, remoto) : db;
+          const mudouLocal = assinaturaDB(mesclado) !== antes;
+          const precisaEnviar = !remoto || assinaturaDB(mesclado) !== assinaturaDB(remoto);
+
+          if (precisaEnviar) {
+            const payload = await this.cifrar(mesclado);
+            const p = await this.api('PUT', { payload, etag });
+            if (p.status === 409) continue; // outro aparelho gravou antes: busca de novo e mescla
+            if (p.status === 413) throw new Error('grande');
+            if (p.status !== 200) throw new Error('servidor');
+            this.cfg.etag = p.data.etag;
+          } else {
+            this.cfg.etag = etag;
+          }
+          if (mudouLocal) { db = mesclado; persist(); aplicarDadosRemotos(); }
+          this.cfg.pendente = false;
+          this.cfg.ultimo = agoraISO();
+          this.salvarCfg();
+          this.setStatus('ok');
+          if (manual) toast('Dados sincronizados');
+          return;
+        }
+        throw new Error('conflito');
+      } catch (e) {
+        const msg = {
+          codigo: 'Não foi possível abrir os dados da equipe. Verifique o código da equipe.',
+          grande: 'Os dados ficaram grandes demais para sincronizar (muitas fotos?).',
+          conflito: 'Muitas alterações simultâneas. Tentaremos novamente em instantes.',
+        }[e.message] || (navigator.onLine === false ? 'Sem conexão com a internet.' : 'Falha ao comunicar com o servidor.');
+        this.setStatus(navigator.onLine === false ? 'offline' : 'erro', msg);
+        if (manual) toast(msg);
+      } finally {
+        this.emCurso = null;
+        if (this.repetir) { this.repetir = false; setTimeout(() => this.sincronizar(), 300); }
+      }
+    })();
+    return this.emCurso;
+  },
+
+  async conectarDoFormulario() {
+    const inp = $('#sync-code');
+    const codigo = (inp?.value || '').trim();
+    if (codigo.length < 10) { inp?.classList.add('invalid'); inp?.focus(); toast('Use um código com pelo menos 10 caracteres.'); return; }
+    if (!window.crypto || !crypto.subtle) { toast('Este navegador não suporta criptografia (abra pelo endereço https).'); return; }
+    const btn = $('#sync-btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Conectando…'; }
+    try {
+      const { equipe, chave } = await this.derivar(codigo);
+      this.cfg = { equipe, chave, pendente: true };
+      this.key = null;
+      // Verifica o código antes de mesclar: se já existe equipe com dados, eles precisam abrir com esta chave
+      const g = await this.api('GET');
+      if (g.status === 200) {
+        try { await this.decifrar(g.data.payload); }
+        catch (e) { this.cfg = null; this.key = null; throw new Error('Código incorreto para os dados encontrados.'); }
+      } else if (g.status !== 404) {
+        this.cfg = null; this.key = null; throw new Error('Servidor indisponível. Tente novamente.');
+      }
+      const nova = g.status === 404;
+      this.salvarCfg();
+      await this.sincronizar();
+      if (this.status === 'ok') toast(nova ? 'Equipe criada! Use o mesmo código nos outros aparelhos.' : 'Conectado! Dados da equipe sincronizados.');
+      render();
+    } catch (e) {
+      toast(e.message || 'Não foi possível conectar.');
+      if (btn) { btn.disabled = false; btn.textContent = 'Conectar'; }
+    }
+  },
+
+  desconectar() {
+    clearTimeout(this.timer);
+    this.cfg = null; this.key = null;
+    try { localStorage.removeItem(SYNC_KEY); } catch (e) {}
+    this.setStatus('off');
+  },
+};
+
+/** Atualiza a tela depois de receber dados de outro aparelho, sem atrapalhar quem está digitando. */
+function aplicarDadosRemotos() {
+  const foco = document.activeElement;
+  const digitando = foco && $('#view').contains(foco) && /^(INPUT|TEXTAREA)$/.test(foco.tagName);
+  if (digitando) { foco.addEventListener('blur', () => render(), { once: true }); return; }
+  render();
+}
+
+function tempoRelativo(iso) {
+  if (!iso) return 'nunca';
+  const s = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 60) return 'agora mesmo';
+  if (s < 3600) return `há ${Math.round(s / 60)} min`;
+  if (s < 86400) return `há ${Math.round(s / 3600)} h`;
+  const d = new Date(iso);
+  return `em ${pad(d.getDate())}/${pad(d.getMonth() + 1)} às ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+const SYNC_TXT = {
+  off: ['Somente neste aparelho', 'cloudOff'],
+  ok: ['Sincronizado', 'cloud'],
+  sincronizando: ['Sincronizando…', 'refresh'],
+  pendente: ['Alterações a enviar', 'refresh'],
+  offline: ['Offline · envio pendente', 'cloudOff'],
+  erro: ['Erro ao sincronizar', 'alert'],
+};
+function syncPillHTML() {
+  const [txt, icon] = SYNC_TXT[Sync.status] || SYNC_TXT.off;
+  return `<button class="sync-pill sp-${Sync.status}" data-sync-pill data-act="ir-sync" title="${esc(Sync.erro || txt)}" aria-label="Sincronização: ${esc(txt)}">${ic(icon, 15, 2.2)}<span>${Sync.status === 'ok' ? 'Sincronizado' : Sync.status === 'off' ? 'Local' : txt.split(' ·')[0]}</span></button>`;
+}
+function syncStatusLinha() {
+  const [txt, icon] = SYNC_TXT[Sync.status] || SYNC_TXT.off;
+  return `<span class="sp-${Sync.status} sync-line">${ic(icon, 16, 2.2)}<b>${esc(txt)}</b></span>
+    <span class="muted small">${Sync.erro ? esc(Sync.erro) : `Última sincronização: ${tempoRelativo(Sync.cfg && Sync.cfg.ultimo)}`}</span>`;
+}
+function syncSectionHTML() {
+  if (Sync.ativo()) {
+    return `
+      <h3 class="section-title">Sincronização entre aparelhos</h3>
+      <div class="card card-pad" id="sync-card">
+        <div class="sync-head">${ic('lock', 20)}<div><b>Conectado à equipe</b><p class="muted small">Dados criptografados de ponta a ponta. Qualquer aparelho com o mesmo código vê as mesmas informações.</p></div></div>
+        <div class="sync-status" id="sync-status">${syncStatusLinha()}</div>
+        <div class="actions">
+          <button class="btn btn-soft" data-act="sync-agora">${ic('refresh', 18)}Sincronizar agora</button>
+          <button class="btn btn-ghost" data-act="sync-sair">${ic('cloudOff', 18)}Desconectar</button>
+        </div>
+      </div>`;
+  }
+  return `
+    <h3 class="section-title">Sincronização entre aparelhos</h3>
+    <form class="card card-pad" id="sync-card" data-form="sync" autocomplete="off">
+      <div class="sync-head">${ic('cloud', 20)}<div><b>Use o app em vários aparelhos</b>
+        <p class="muted small">Crie um <b>código da equipe</b> e digite o mesmo código em cada celular, tablet ou computador. Os dados são criptografados no aparelho antes de ir para a nuvem — sem o código, ninguém consegue lê-los.</p></div></div>
+      <label class="label" for="sync-code" style="margin-top:14px">Código da equipe</label>
+      <div class="code-row">
+        <input class="input" id="sync-code" type="password" minlength="10" placeholder="Ex.: centrodia-esperanca-2026" autocapitalize="off" spellcheck="false" />
+        <button type="button" class="icon-btn" data-act="sync-mostrar" aria-label="Mostrar ou ocultar código">${ic('eye', 18)}</button>
+      </div>
+      <p class="hint">Mínimo de 10 caracteres. Guarde-o com segurança: ele <b>não pode ser recuperado</b>. Os dados deste aparelho serão combinados com os da equipe.</p>
+      <button class="btn btn-primary btn-block" type="submit" id="sync-btn" style="margin-top:12px">${ic('lock', 18)}Conectar</button>
+    </form>`;
+}
+
+// Gatilhos de sincronização: ao abrir, ao voltar para o app, ao reconectar e a cada minuto
+window.addEventListener('online', () => Sync.sincronizar());
+window.addEventListener('offline', () => Sync.ativo() && Sync.setStatus('offline'));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) Sync.sincronizar(); });
+setInterval(() => { if (!document.hidden) Sync.sincronizar(); }, 60000);
 
 /* ===================== Detecção automática de turno ===================== */
 function tickTurno() {
@@ -1051,10 +1519,15 @@ setInterval(tickTurno, 30000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) tickTurno(); });
 
 // Sincroniza alterações feitas em outra aba
-window.addEventListener('storage', (e) => { if (e.key === STORE_KEY) { db = load(); if (!$('#sheet-root').innerHTML) render(); } });
+window.addEventListener('storage', (e) => {
+  if (e.key === STORE_KEY) { db = load(); if (!$('#sheet-root').innerHTML) render(); }
+  if (e.key === SYNC_KEY) { Sync.carregarCfg(); Sync.key = null; render(); }
+});
 
 /* ============================== Init ============================== */
+Sync.carregarCfg();
 render();
+Sync.sincronizar();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e)));
