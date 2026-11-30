@@ -7,7 +7,7 @@
 /* ---------------------------- Constantes ---------------------------- */
 const STORE_KEY = 'centrodiaevo:v1';
 const SYNC_KEY = 'centrodiaevo:sync';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 const DIAS = [
   { v: 1, s: 'Seg', l: 'Segunda' },
@@ -61,6 +61,7 @@ const P = {
   cloudOff: '<path d="m2 2 20 20"/><path d="M5.8 9.6A5 5 0 0 0 7 19h10.5c.4 0 .8-.06 1.17-.17"/><path d="M21.3 16.3A4 4 0 0 0 19.5 11a6 6 0 0 0-8.9-4.6"/>',
   refresh: '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  pill: '<path d="m10.5 20.5 10-10a4.95 4.95 0 1 0-7-7l-10 10a4.95 4.95 0 1 0 7 7z"/><path d="m8.5 8.5 7 7"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
 };
@@ -78,13 +79,22 @@ const pad = (n) => String(n).padStart(2, '0');
 
 function toISO(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
 function fromISO(iso) { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); }
-function todayISO() { return toISO(new Date()); }
+/* Data e hora oficiais de Brasília, independentemente do fuso configurado no aparelho */
+const FUSO = 'America/Sao_Paulo';
+const fmtBR = new Intl.DateTimeFormat('en-CA', { timeZone: FUSO, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function agoraBrasilia() {
+  const p = {};
+  for (const x of fmtBR.formatToParts(new Date())) p[x.type] = x.value;
+  return { iso: `${p.year}-${p.month}-${p.day}`, h: Number(p.hour) % 24, m: Number(p.minute) };
+}
+function todayISO() { return agoraBrasilia().iso; }
 function addDays(iso, n) { const d = fromISO(iso); d.setDate(d.getDate() + n); return toISO(d); }
 function weekday(iso) { return fromISO(iso).getDay(); }
 function formatBR(iso) { const [y, m, d] = iso.split('-'); return `${d}/${m}/${y}`; }
 function formatLong(iso) { const d = fromISO(iso); return `${DIA_NOMES[d.getDay()]}, ${d.getDate()} de ${MESES[d.getMonth()]}`; }
 function formatShort(iso) { const d = fromISO(iso); return `${DIA_NOMES[d.getDay()].slice(0, 3)}, ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`; }
-function turnoAgora() { return new Date().getHours() < 12 ? 'manha' : 'tarde'; }
+/** Até 11h59 (Brasília) → Manhã; a partir de 12h00 → Tarde. */
+function turnoAgora() { return agoraBrasilia().h < 12 ? 'manha' : 'tarde'; }
 
 function idade(nasc) {
   if (!nasc) return null;
@@ -157,6 +167,7 @@ function normalizaDB(d) {
   out.assistidos = out.assistidos.map((a) => {
     const x = { ...a };
     if (!Array.isArray(x.cids)) x.cids = [];
+    if (!Array.isArray(x.medicacoes)) x.medicacoes = [];
     if (!Array.isArray(x.dias)) x.dias = [];
     // O serviço não oferece período integral: migra para Manhã e sinaliza para revisão
     if (x.turno !== 'manha' && x.turno !== 'tarde') { x.turno = 'manha'; x.revisarTurno = true; }
@@ -210,10 +221,13 @@ const state = {
   tab: sessionStorage.getItem('cde:tab') || 'home',
   date: todayISO(),
   turno: turnoAgora(),
-  manual: false,
+  manual: false,     // true quando o profissional escolheu outro dia/turno
+  manualRef: '',     // turno "oficial" no momento da escolha manual
   busca: '',
-  rep: { de: todayISO(), ate: todayISO(), turno: 'ambos', sel: null, texto: '' },
+  rep: { de: todayISO(), ate: todayISO(), turno: 'ambos', freq: 'todos', modo: 'completo', sel: null, texto: '' },
 };
+/** Marca escolha manual; ela vale até o próximo turno oficial começar (ex.: 12h). */
+function setManual() { state.manual = true; state.manualRef = todayISO() + '|' + turnoAgora(); }
 
 /* ============================ Navegação ============================ */
 const TABS = [
@@ -250,7 +264,7 @@ function render() {
 
 /* ================================ HOME ================================ */
 function viewHome() {
-  const h = new Date().getHours();
+  const h = agoraBrasilia().h;
   const saud = h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
   const lista = assistidosDoTurno(state.date, state.turno);
   const w = weekday(state.date);
@@ -326,11 +340,17 @@ function cardAssistido(a) {
   return `
     <button class="p-card st-${st}" data-act="evoluir" data-id="${a.id}" aria-label="${esc(a.nome)}, ${STATUS[st]}">
       ${cornerIco ? `<span class="corner">${ic(cornerIco, 14, 3)}</span>` : ''}
-      ${avatarHTML(a)}
-      <div class="name">${esc(a.nome)}</div>
+      ${avatarHTML(a, 'md')}
+      <div class="name" title="${esc(a.nome)}">${esc(nomeCurto(a.nome))}</div>
       ${id !== null || (a.cids && a.cids.length) ? `<div class="meta">${[id !== null ? `${id} anos` : '', (a.cids || []).slice(0, 2).map((c) => esc(c.c)).join(', ')].filter(Boolean).join(' · ')}</div>` : ''}
-      <span class="pill st-${st}">${STATUS[st]}</span>
+      <span class="pill st-${st}">${STATUS_CURTO[st]}</span>
     </button>`;
+}
+const STATUS_CURTO = { pendente: 'Pendente', presente: 'Presente', falta: 'Falta', justificada: 'Justificada' };
+/** "Maria Aparecida Souza" → "Maria Souza" (cards compactos); o nome completo fica no title/aria. */
+function nomeCurto(nome) {
+  const p = String(nome || '').trim().split(/\s+/);
+  return p.length > 2 ? `${p[0]} ${p[p.length - 1]}` : p.join(' ');
 }
 
 function emptyState(icon, title, text, action) {
@@ -346,7 +366,8 @@ function abrirEvolucao(id) {
   const e = getEvo(state.date, state.turno, id);
   draft = e
     ? { ...clone(e) }
-    : { status: null, justificativa: '', marcadores: [], atividades: {}, obs: '' };
+    : { status: null, justificativa: '', marcadores: [], atividades: {}, medicacoes: [], obs: '' };
+  if (!Array.isArray(draft.medicacoes)) draft.medicacoes = [];
   draft.assistidoId = id;
   if (Array.isArray(draft.atividades)) {
     // compatibilidade: array de {nome,nivel}
@@ -378,9 +399,14 @@ function renderEvoBody() {
   const marcadores = [...cfg.marcadores, ...draft.marcadores.filter((m) => !cfg.marcadores.includes(m))];
   const atividades = [...cfg.atividades, ...Object.keys(draft.atividades).filter((x) => !cfg.atividades.includes(x))];
   const a = getAssistido(draft.assistidoId);
+  const medsEvo = [...((a && a.medicacoes) || []).map((m) => m.nome), ...draft.medicacoes.filter((m) => !((a && a.medicacoes) || []).some((x) => x.nome === m))];
 
   body.innerHTML = `
-    ${a && ((a.cids && a.cids.length) || a.obs) ? `<div class="note">${ic('alert', 16)}<span>${(a.cids || []).map((c) => `<b>${esc(c.c)}</b> ${esc(c.d)}`).join(' · ')}${a.cids && a.cids.length && a.obs ? '<br>' : ''}${esc(a.obs || '')}</span></div>` : ''}
+    ${a && ((a.cids && a.cids.length) || (a.medicacoes && a.medicacoes.length) || a.obs) ? `<div class="note">${ic('alert', 16)}<span>${[
+      (a.cids || []).map((c) => `<b>${esc(c.c)}</b> ${esc(c.d)}`).join(' · '),
+      (a.medicacoes || []).length ? `<b>Medicações:</b> ${a.medicacoes.map((m) => esc(m.nome) + (m.posologia ? ` (${esc(m.posologia)})` : '')).join('; ')}` : '',
+      esc(a.obs || ''),
+    ].filter(Boolean).join('<br>')}</span></div>` : ''}
     <h3 class="section-title">Frequência</h3>
     <div class="seg seg-lg" role="group" aria-label="Frequência">
       <button class="s-presente" data-act="evo-status" data-s="presente" aria-pressed="${st === 'presente'}">${ic('check', 16, 2.6)}Presente</button>
@@ -413,6 +439,11 @@ function renderEvoBody() {
             </div>
           </div>`;
         }).join('')}</div>` : `<p class="small muted">Nenhuma atividade configurada. Adicione em Ajustes.</p>`}
+        ${medsEvo.length ? `
+        <h3 class="section-title">Medicação administrada no atendimento</h3>
+        <div class="chips">${medsEvo.map((m) => `
+          <button class="chip" data-act="evo-med" data-v="${esc(m)}" aria-pressed="${draft.medicacoes.includes(m)}">${ic('check', 14, 3).replace('<svg', '<svg class="chk"')}${esc(m)}</button>`).join('')}</div>
+        <p class="hint">Marque apenas o que foi administrado durante este atendimento.</p>` : ''}
       </div>` : ''}
 
     ${st ? `
@@ -450,6 +481,7 @@ function salvarEvolucao() {
     justificativa: draft.status === 'justificada' ? draft.justificativa.trim() : '',
     marcadores: presente ? draft.marcadores.slice() : [],
     atividades: presente ? Object.entries(draft.atividades).filter(([, l]) => l).map(([nome, nivel]) => ({ nome, nivel })) : [],
+    medicacoes: presente ? draft.medicacoes.slice() : [],
     obs: draft.obs.trim(),
     updatedAt: agoraISO(),
   };
@@ -506,8 +538,9 @@ function listaAssistidosHTML(lista) {
 let form = null;
 function abrirFormAssistido(id) {
   const a = id ? getAssistido(id) : null;
-  form = a ? clone(a) : { id: null, nome: '', nascimento: '', obs: '', cids: [], dias: [], turno: 'manha', foto: '' };
+  form = a ? clone(a) : { id: null, nome: '', nascimento: '', obs: '', cids: [], medicacoes: [], dias: [], turno: 'manha', foto: '' };
   if (!Array.isArray(form.cids)) form.cids = [];
+  if (!Array.isArray(form.medicacoes)) form.medicacoes = [];
   Cid.carregar(); // pré-carrega a tabela CID-10 em segundo plano
   openSheet(`
     <div class="sheet-grab"></div>
@@ -554,8 +587,18 @@ function formAssistidoHTML() {
       <p class="hint" id="f-cid-hint">Tabela oficial CID-10 (DATASUS) disponível offline. Códigos do DSM-5-TR ou CID-11 podem ser incluídos como texto livre.</p>
     </div>
     <div class="field">
+      <label class="label" for="f-med-nome">Medicações em uso</label>
+      <div id="f-meds">${medChipsHTML()}</div>
+      <div class="med-add">
+        <input class="input" id="f-med-nome" placeholder="Medicamento (ex.: Risperidona 1 mg)" autocomplete="off" maxlength="80" />
+        <input class="input" id="f-med-pos" placeholder="Horário/posologia (ex.: 1 cp às 8h)" autocomplete="off" maxlength="80" />
+        <button type="button" class="btn btn-soft btn-sm" data-act="med-add">${ic('plus', 16, 2.4)}Adicionar medicação</button>
+      </div>
+      <p class="hint">Usadas na evolução detalhada e para marcar a medicação administrada no atendimento.</p>
+    </div>
+    <div class="field">
       <label class="label" for="f-obs">Observações gerais</label>
-      <textarea class="textarea" id="f-obs" data-fbind="obs" placeholder="Opcional. Ex.: nível de suporte, alergias, medicações em uso.">${esc(form.obs)}</textarea>
+      <textarea class="textarea" id="f-obs" data-fbind="obs" placeholder="Opcional. Ex.: nível de suporte, alergias, cuidados específicos.">${esc(form.obs)}</textarea>
     </div>
     <div class="field">
       <span class="label">Dias que frequenta <span class="req">*</span></span>
@@ -627,21 +670,28 @@ function refreshForm() {
 }
 
 /* ============================ EVOLUÇÕES ============================ */
+const FREQ = { todos: 'Todos', presentes: 'Presentes', ausentes: 'Ausentes' };
+function passaFreq(r, f) { return f === 'todos' || (f === 'presentes' ? r.status === 'presente' : r.status !== 'presente'); }
+function intervaloRep() { const { de, ate } = state.rep; return de <= ate ? [de, ate] : [ate, de]; }
+
 function registrosFiltrados() {
-  const { de, ate, turno } = state.rep;
-  const ini = de <= ate ? de : ate, fim = de <= ate ? ate : de;
-  return Object.values(db.evolucoes).filter((r) => r.date >= ini && r.date <= fim && (turno === 'ambos' || r.turno === turno));
+  const { turno, freq } = state.rep;
+  const [ini, fim] = intervaloRep();
+  return Object.values(db.evolucoes).filter((r) => r.date >= ini && r.date <= fim &&
+    (turno === 'ambos' || r.turno === turno) && passaFreq(r, freq));
 }
 function nomeDoRegistro(r) { const a = getAssistido(r.assistidoId); return a ? a.nome : r.nome || 'Assistido removido'; }
 
 function pessoasDoFiltro() {
   const m = new Map();
   registrosFiltrados().forEach((r) => {
-    const p = m.get(r.assistidoId) || { id: r.assistidoId, nome: nomeDoRegistro(r), n: 0 };
-    p.n++; m.set(r.assistidoId, p);
+    const p = m.get(r.assistidoId) || { id: r.assistidoId, nome: nomeDoRegistro(r), pres: 0, aus: 0 };
+    r.status === 'presente' ? p.pres++ : p.aus++;
+    m.set(r.assistidoId, p);
   });
   return [...m.values()].sort(sortNome);
 }
+const plural = (n, um, varios) => `${n} ${n === 1 ? um : varios}`;
 
 function viewEvolucoes() {
   const r = state.rep;
@@ -649,6 +699,8 @@ function viewEvolucoes() {
   if (r.sel === null) r.sel = new Set(pessoas.map((p) => p.id));
   const todos = pessoas.length > 0 && pessoas.every((p) => r.sel.has(p.id));
   const nSel = pessoas.filter((p) => r.sel.has(p.id)).length;
+  const seg = (act, key, opts) => `<div class="seg" role="group">${Object.entries(opts).map(([k, l]) =>
+    `<button data-act="${act}" data-v="${k}" aria-pressed="${r[key] === k}">${l}</button>`).join('')}</div>`;
 
   return `
     <header class="page-head">
@@ -676,14 +728,12 @@ function viewEvolucoes() {
         <button class="btn btn-ghost btn-sm" data-act="rep-periodo" data-p="semana">Esta semana</button>
         <button class="btn btn-ghost btn-sm" data-act="rep-periodo" data-p="mes">Este mês</button>
       </div>
-      <div class="field">
-        <span class="label">Turno</span>
-        <div class="seg" role="group" aria-label="Turno do relatório">
-          <button data-act="rep-turno" data-t="ambos" aria-pressed="${r.turno === 'ambos'}">Ambos</button>
-          <button data-act="rep-turno" data-t="manha" aria-pressed="${r.turno === 'manha'}">Manhã</button>
-          <button data-act="rep-turno" data-t="tarde" aria-pressed="${r.turno === 'tarde'}">Tarde</button>
-        </div>
-      </div>
+      <div class="field"><span class="label">Turno</span>${seg('rep-turno', 'turno', { ambos: 'Todos', manha: 'Manhã', tarde: 'Tarde' })}</div>
+      <div class="field"><span class="label">Frequência</span>${seg('rep-freq', 'freq', FREQ)}</div>
+      <div class="field"><span class="label">Tipo de evolução</span>${seg('rep-modo', 'modo', { completo: 'Detalhada', resumido: 'Resumida' })}
+        <p class="hint">${r.modo === 'completo'
+          ? 'Inclui CIDs, medicações, comparação com os últimos 30 dias e síntese do período.'
+          : 'Um parágrafo curto por atendimento.'}</p></div>
     </div>
 
     <h3 class="section-title">Assistidos com registro no período</h3>
@@ -698,19 +748,19 @@ function viewEvolucoes() {
             <span class="check ${r.sel.has(p.id) ? 'on' : ''}">${ic('check', 14, 3)}</span>
             ${avatarHTML(getAssistido(p.id) || { nome: p.nome }, 'sm')}
             <div class="row-main"><div class="row-title">${esc(p.nome)}</div>
-            <div class="row-sub">${p.n} ${p.n === 1 ? 'registro' : 'registros'}</div></div>
+            <div class="row-sub">${[p.pres ? `<span class="tx-ok">${plural(p.pres, 'presença', 'presenças')}</span>` : '', p.aus ? `<span class="tx-bad">${plural(p.aus, 'ausência', 'ausências')}</span>` : ''].filter(Boolean).join(' · ')}</div></div>
           </button>`).join('')}
       </div>
       <div style="margin-top:14px">
         <button class="btn btn-primary btn-block" data-act="rep-gerar" ${nSel ? '' : 'disabled'}>${ic('spark', 18)}Gerar evolução</button>
       </div>`
-    : emptyState('file', 'Nenhum registro encontrado', 'Não há evoluções salvas para o período e turno selecionados. Registre atendimentos na Home.', '')}
+    : emptyState('file', 'Nenhum registro encontrado', `Não há evoluções ${r.freq === 'presentes' ? 'de presença ' : r.freq === 'ausentes' ? 'de ausência ' : ''}para o período e turno selecionados.`, '')}
 
     ${r.texto ? `
       <h3 class="section-title">Texto gerado</h3>
       <div class="card card-pad" id="rep-out-card">
         <textarea class="textarea report-out" id="rep-texto" aria-label="Texto da evolução (editável)">${esc(r.texto)}</textarea>
-        <p class="hint">Você pode ajustar o texto antes de copiar ou exportar.</p>
+        <p class="hint">Você pode ajustar o texto antes de copiar ou exportar. O texto gerado não altera os registros salvos.</p>
         <div class="actions">
           <button class="btn btn-primary" data-act="rep-copiar" id="btn-copiar">${ic('copy', 18)}Copiar texto</button>
           <button class="btn btn-soft" data-act="rep-share">${ic('share', 18)}Compartilhar</button>
@@ -721,6 +771,10 @@ function viewEvolucoes() {
 }
 
 const ORDEM_TURNO = { manha: 0, tarde: 1 };
+const ordemRegistro = (a, b) => a.date.localeCompare(b.date) || ORDEM_TURNO[a.turno] - ORDEM_TURNO[b.turno];
+const capitaliza = (t) => (t ? t[0].toUpperCase() + t.slice(1) : t);
+
+/* ---------- Evolução resumida (formato original) ---------- */
 function gerarTextoRegistro(r) {
   const cab = `${nomeDoRegistro(r)} - ${formatBR(r.date)} (${TURNOS[r.turno]})`;
   const partes = [];
@@ -741,22 +795,153 @@ function gerarTextoRegistro(r) {
   if (r.obs) partes.push(`Observações: ${finalizaFrase(r.obs)}`);
   return `${cab}: ${partes.join(' ')}`;
 }
+
+/* ---------- Evolução detalhada ---------- */
+const JANELA_DIAS = 30;
+
+/** Atendimentos do mesmo assistido nos 30 dias ANTERIORES ao registro (somente leitura). */
+function historicoAnterior(r) {
+  const lim = addDays(r.date, -JANELA_DIAS);
+  return Object.values(db.evolucoes)
+    .filter((x) => x.assistidoId === r.assistidoId && x.date >= lim && ordemRegistro(x, r) < 0)
+    .sort(ordemRegistro);
+}
+function estatisticas(regs) {
+  const st = { total: regs.length, pres: 0, falta: 0, just: 0, marc: new Map(), ativ: new Map(), medRegs: 0, medAdm: 0 };
+  for (const x of regs) {
+    if (x.status === 'presente') {
+      st.pres++;
+      (x.marcadores || []).forEach((m) => st.marc.set(m, (st.marc.get(m) || 0) + 1));
+      (x.atividades || []).forEach((a) => {
+        const v = st.ativ.get(a.nome) || { part: 0, eng: 0 };
+        a.nivel === 'engajou' ? v.eng++ : v.part++;
+        st.ativ.set(a.nome, v);
+      });
+      if (Array.isArray(x.medicacoes)) { st.medRegs++; if (x.medicacoes.length) st.medAdm++; }
+    } else if (x.status === 'justificada') st.just++;
+    else st.falta++;
+  }
+  return st;
+}
+const nDe = (n, total) => `${n} de ${plural(total, 'atendimento', 'atendimentos')}`;
+const ordenaContagem = (map) => [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'pt-BR'));
+
+function textoComparativo(r, hist) {
+  if (!hist.length) return 'Sem atendimentos registrados nos 30 dias anteriores para comparação.';
+  const h = estatisticas(hist);
+  const frases = [];
+  const aus = h.falta + h.just;
+  const detAus = !h.just ? '' : h.just === aus ? (aus === 1 ? ', justificada' : ', todas justificadas') : `, ${h.just} justificada${h.just > 1 ? 's' : ''}`;
+  frases.push(h.pres
+    ? `Nos 30 dias anteriores, compareceu a ${nDe(h.pres, h.total)} registrados` + (aus ? ` (${plural(aus, 'ausência', 'ausências')}${detAus}).` : ', sem ausências.')
+    : `Nos 30 dias anteriores, não compareceu a nenhum dos ${plural(h.total, 'atendimento registrado', 'atendimentos registrados')}${detAus ? ` (${detAus.slice(2)})` : ''}.`);
+
+  if (r.status === 'presente' && h.pres) {
+    const hoje = r.marcadores || [];
+    const rec = hoje.filter((m) => h.marc.get(m));
+    const novos = hoje.filter((m) => !h.marc.get(m));
+    const sumidos = ordenaContagem(h.marc).filter(([m, n]) => !hoje.includes(m) && n >= 2 && n / h.pres >= 0.3);
+    if (rec.length) frases.push(`${capitaliza(listaPt(rec.map((m) => `${lowerFirst(m)} (${nDe(h.marc.get(m), h.pres)} com presença)`)))} já ${rec.length > 1 ? 'constavam' : 'constava'} nos registros anteriores, indicando padrão recorrente.`);
+    if (novos.length) frases.push(`${capitaliza(listaPt(novos.map(lowerFirst)))} não ${novos.length > 1 ? 'constavam' : 'constava'} nos registros do período, configurando alteração em relação ao padrão observado.`);
+    if (sumidos.length) frases.push(`Neste atendimento não houve registro de ${listaPt(sumidos.map(([m, n]) => `${lowerFirst(m)} (presente em ${nDe(n, h.pres)})`))}.`);
+    if (!hoje.length && !h.marc.size) frases.push('Mantém ausência de alterações comportamentais entre os marcadores avaliados.');
+
+    const engAnt = ordenaContagem(new Map([...h.ativ].map(([k, v]) => [k, v.eng]))).filter(([, n]) => n > 0);
+    const engHoje = (r.atividades || []).filter((a) => a.nivel === 'engajou').map((a) => a.nome);
+    const engNovo = engHoje.filter((a) => !(h.ativ.get(a) && h.ativ.get(a).eng));
+    if (engAnt.length) frases.push(`Historicamente, apresenta maior engajamento ativo em ${listaPt(engAnt.slice(0, 3).map(([a, n]) => `${a} (${n}x)`))}.`);
+    if (engNovo.length) frases.push(`Demonstrou engajamento ativo inédito no período em ${listaPt(engNovo)}.`);
+    if (!(r.atividades || []).length && h.ativ.size) frases.push('A não participação nas atividades difere do observado nos atendimentos anteriores.');
+
+    if (h.medRegs) frases.push(`Medicação administrada no Centro Dia em ${nDe(h.medAdm, h.medRegs)} com registro de medicação.`);
+  }
+  if (r.status !== 'presente') {
+    const n = aus + 1;
+    frases.push(`Trata-se da ${n}ª ausência nos últimos 30 dias.`);
+    if (n >= 3) frases.push('Sugere-se contato com a família/responsáveis para acompanhamento da frequência.');
+  }
+  return frases.join(' ');
+}
+
+function textoAtendimento(r) {
+  const turno = `${TURNOS[r.turno].toLowerCase()}`;
+  const f = [];
+  if (r.status === 'presente') {
+    f.push(`Compareceu ao atendimento do turno da ${turno}.`);
+    f.push(r.marcadores.length
+      ? `Durante o atendimento, apresentou ${listaPt(r.marcadores.map(lowerFirst))}.`
+      : 'Não foram registradas alterações entre os marcadores comportamentais avaliados.');
+    const part = r.atividades.map((a) => a.nome);
+    const eng = r.atividades.filter((a) => a.nivel === 'engajou').map((a) => a.nome);
+    if (!part.length) f.push('Não participou das atividades propostas.');
+    else if (eng.length === part.length) f.push(`Participou das atividades de ${listaPt(part)}, com engajamento ativo em ${eng.length > 1 ? 'todas' : 'toda a proposta'}.`);
+    else if (eng.length) f.push(`Participou das atividades de ${listaPt(part)}, demonstrando engajamento ativo em ${listaPt(eng)}.`);
+    else f.push(`Participou das atividades de ${listaPt(part)}.`);
+    if ((r.medicacoes || []).length) f.push(`Recebeu no Centro Dia a medicação prescrita: ${listaPt(r.medicacoes)}.`);
+  } else if (r.status === 'justificada') {
+    f.push(`Não compareceu ao atendimento do turno da ${turno}. Falta justificada — motivo: ${finalizaFrase(lowerFirst(r.justificativa))}`);
+  } else {
+    f.push(`Não compareceu ao atendimento do turno da ${turno}, sem justificativa registrada.`);
+  }
+  if (r.obs) f.push(`Observações: ${finalizaFrase(r.obs)}`);
+  return f.join(' ');
+}
+
+function blocoDetalhado(lista) {
+  const r0 = lista[0];
+  const a = getAssistido(r0.assistidoId);
+  const linhas = [nomeDoRegistro(r0).toUpperCase()];
+  const id = a ? idade(a.nascimento) : null;
+  if (id !== null) linhas.push(`Idade: ${id} anos · Turno: ${TURNOS[a.turno]} (${HORARIOS[a.turno]})`);
+  if (a && a.cids && a.cids.length) linhas.push(`Diagnósticos: ${a.cids.map((c) => `${c.c} – ${c.d}${c.f && c.f !== 'CID-10' ? ` (${c.f})` : ''}`).join('; ')}.`);
+  if (a && a.medicacoes && a.medicacoes.length) linhas.push(`Medicações em uso: ${a.medicacoes.map((m) => m.nome + (m.posologia ? ` (${m.posologia})` : '')).join('; ')}.`);
+  if (a && a.obs) linhas.push(`Observações do cadastro: ${finalizaFrase(a.obs)}`);
+
+  const partes = [linhas.join('\n')];
+  for (const r of lista) {
+    partes.push(`${formatBR(r.date)} · ${TURNOS[r.turno]} (${HORARIOS[r.turno]})\n` +
+      `Evolução: ${textoAtendimento(r)}\n` +
+      `Comparativo: ${textoComparativo(r, historicoAnterior(r))}`);
+  }
+  if (lista.length > 1) {
+    const st = estatisticas(lista);
+    const s = [`${plural(st.total, 'atendimento registrado', 'atendimentos registrados')}: ${plural(st.pres, 'presença', 'presenças')}` +
+      (st.falta + st.just ? `, ${plural(st.falta + st.just, 'ausência', 'ausências')}${st.just ? ` (${st.just} justificada${st.just > 1 ? 's' : ''})` : ''}` : '') + '.'];
+    const mf = ordenaContagem(st.marc);
+    if (mf.length) s.push(`Marcadores mais frequentes: ${listaPt(mf.slice(0, 4).map(([m, n]) => `${lowerFirst(m)} (${n}x)`))}.`);
+    const af = [...st.ativ].sort((x, y) => (y[1].part + y[1].eng) - (x[1].part + x[1].eng));
+    if (af.length) s.push(`Atividades com maior participação: ${listaPt(af.slice(0, 4).map(([n, v]) => `${n} (${v.part + v.eng}x${v.eng ? `, ${v.eng} com engajamento ativo` : ''})`))}.`);
+    if (st.medRegs) s.push(`Medicação administrada no Centro Dia em ${nDe(st.medAdm, st.medRegs)} com registro.`);
+    partes.push(`Síntese do período: ${s.join(' ')}`);
+  }
+  if (a && ((a.cids && a.cids.length) || (a.medicacoes && a.medicacoes.length))) {
+    partes.push(`Nota: evolução elaborada considerando ${listaPt([
+      a.cids && a.cids.length ? `o quadro diagnóstico registrado (${a.cids.map((c) => c.c).join(', ')})` : '',
+      a.medicacoes && a.medicacoes.length ? 'as medicações em uso' : '',
+      'o histórico de comportamento e frequência dos últimos 30 dias',
+    ].filter(Boolean))}. Os achados devem ser interpretados pela equipe técnica responsável.`);
+  }
+  return partes.join('\n\n');
+}
+
 function gerarRelatorio() {
   const r = state.rep;
   const regs = registrosFiltrados().filter((x) => r.sel.has(x.assistidoId));
   if (!regs.length) { toast('Selecione ao menos um assistido.'); return; }
   const grupos = new Map();
   regs.forEach((x) => { const k = x.assistidoId; if (!grupos.has(k)) grupos.set(k, []); grupos.get(k).push(x); });
-  const blocos = [...grupos.values()]
+  const listas = [...grupos.values()]
     .sort((a, b) => nomeDoRegistro(a[0]).localeCompare(nomeDoRegistro(b[0]), 'pt-BR'))
-    .map((lst) => lst
-      .sort((a, b) => a.date.localeCompare(b.date) || ORDEM_TURNO[a.turno] - ORDEM_TURNO[b.turno])
-      .map(gerarTextoRegistro).join('\n\n'));
+    .map((lst) => lst.sort(ordemRegistro));
+  const blocos = r.modo === 'resumido'
+    ? listas.map((lst) => lst.map(gerarTextoRegistro).join('\n\n'))
+    : listas.map(blocoDetalhado);
 
-  const ini = r.de <= r.ate ? r.de : r.ate, fim = r.de <= r.ate ? r.ate : r.de;
+  const [ini, fim] = intervaloRep();
   const periodo = ini === fim ? formatBR(ini) : `${formatBR(ini)} a ${formatBR(fim)}`;
-  const turnoTxt = r.turno === 'ambos' ? 'Manhã e Tarde' : TURNOS[r.turno];
-  const cab = `EVOLUÇÕES DIÁRIAS — CENTRO DIA\nPeríodo: ${periodo} · Turno: ${turnoTxt}\n${'─'.repeat(32)}`;
+  const turnoTxt = r.turno === 'ambos' ? 'Manhã e Tarde' : `${TURNOS[r.turno]} (${HORARIOS[r.turno]})`;
+  const titulo = r.modo === 'resumido' ? 'EVOLUÇÕES DIÁRIAS — CENTRO DIA' : 'EVOLUÇÕES DETALHADAS — CENTRO DIA';
+  const cab = `${titulo}\nPeríodo: ${periodo} · Turno: ${turnoTxt} · Frequência: ${FREQ[r.freq]}\n${'─'.repeat(32)}`;
   r.texto = `${cab}\n\n${blocos.join('\n\n' + '─'.repeat(32) + '\n\n')}\n`;
   render();
   setTimeout(() => $('#rep-out-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
@@ -806,10 +991,23 @@ function exportarPDF() {
   const linhas = txt.split('\n');
   const [titulo, sub] = [linhas[0] || '', linhas[1] || ''];
   const corpo = linhas.slice(3).join('\n').trim();
+  // Formata uma linha: cabeçalho do formato resumido, data/turno ou "Rótulo:" em negrito
+  const linhaHTML = (l) => {
+    let m = l.match(/^(.+? - \d{2}\/\d{2}\/\d{4} \([^)]+\)):\s?(.*)$/);
+    if (m) return `<strong>${esc(m[1])}:</strong> ${esc(m[2])}`;
+    if (/^\d{2}\/\d{2}\/\d{4} · /.test(l)) return `<span class="dt">${esc(l)}</span>`;
+    m = l.match(/^([A-ZÀ-Úa-zà-ú][^:]{1,34}):\s(.*)$/);
+    if (m) return `<strong>${esc(m[1])}:</strong> ${esc(m[2])}`;
+    return esc(l);
+  };
   const paras = corpo.split(/\n{2,}/).map((p) => {
-    if (/^─+$/.test(p.trim())) return '<hr>';
-    const m = p.match(/^(.+? - \d{2}\/\d{2}\/\d{4} \([^)]+\)):\s?([\s\S]*)$/);
-    return m ? `<p><strong>${esc(m[1])}:</strong> ${esc(m[2])}</p>` : `<p>${esc(p).replace(/\n/g, '<br>')}</p>`;
+    const t = p.trim();
+    if (/^─+$/.test(t)) return '<hr>';
+    const ls = t.split('\n');
+    if (ls[0] === ls[0].toUpperCase() && /[A-ZÀ-Ú]/.test(ls[0]) && !/[:·]/.test(ls[0])) {
+      return `<h2>${esc(ls[0])}</h2>${ls.length > 1 ? `<p class="cad">${ls.slice(1).map(linhaHTML).join('<br>')}</p>` : ''}`;
+    }
+    return `<p>${ls.map(linhaHTML).join('<br>')}</p>`;
   }).join('');
   const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${esc(nomeArquivo('pdf').replace('.pdf', ''))}</title>
   <style>
@@ -820,13 +1018,16 @@ function exportarPDF() {
     .sub { color: #475569; font-size: 10pt; margin-top: 3px; }
     p { margin: 0 0 10px; text-align: justify; page-break-inside: avoid; }
     hr { border: 0; border-top: 1px solid #E2E8F0; margin: 14px 0; }
+    h2 { font-size: 12.5pt; margin: 6px 0 4px; color: #0F172A; letter-spacing: .02em; page-break-after: avoid; }
+    p.cad { background: #F1F5F9; padding: 8px 10px; border-radius: 6px; font-size: 10.5pt; text-align: left; }
+    .dt { font-weight: 700; color: #0F766E; }
     footer { margin-top: 36px; font-size: 9pt; color: #64748B; }
     .ass { margin-top: 48px; width: 260px; border-top: 1px solid #334155; padding-top: 4px; font-size: 9.5pt; color: #334155; }
   </style></head><body>
   <header><h1>${esc(titulo)}</h1><div class="sub">${esc(sub)}</div></header>
   ${paras}
   <div class="ass">Profissional responsável</div>
-  <footer>Gerado em ${formatBR(todayISO())} às ${pad(new Date().getHours())}:${pad(new Date().getMinutes())} · CentroDiaEvo</footer>
+  <footer>Gerado em ${formatBR(todayISO())} às ${pad(agoraBrasilia().h)}:${pad(agoraBrasilia().m)} (horário de Brasília) · CentroDiaEvo</footer>
   </body></html>`;
 
   const f = document.createElement('iframe');
@@ -968,8 +1169,8 @@ document.addEventListener('click', (e) => {
     case 'backdrop': if (e.target === el) closeSheet(); break;
 
     /* Home */
-    case 'turno': state.turno = el.dataset.t; state.manual = true; render(); break;
-    case 'dia': state.date = addDays(state.date, Number(el.dataset.d)); state.manual = true; render(); break;
+    case 'turno': state.turno = el.dataset.t; setManual(); render(); break;
+    case 'dia': state.date = addDays(state.date, Number(el.dataset.d)); setManual(); render(); break;
     case 'agora': state.date = todayISO(); state.turno = turnoAgora(); state.manual = false; render(); break;
     case 'evoluir': abrirEvolucao(el.dataset.id); break;
 
@@ -1027,6 +1228,18 @@ document.addEventListener('click', (e) => {
       const inp = $('#f-cid'); inp.value = ''; $('#f-cid-res').hidden = true; inp.focus();
       break;
     }
+    case 'med-add': adicionarMedicacao(); break;
+    case 'med-rem':
+      form.medicacoes.splice(Number(el.dataset.i), 1);
+      $('#f-meds').innerHTML = medChipsHTML();
+      break;
+    case 'evo-med': {
+      const v = el.dataset.v;
+      const i = draft.medicacoes.indexOf(v);
+      if (i >= 0) draft.medicacoes.splice(i, 1); else draft.medicacoes.push(v);
+      el.setAttribute('aria-pressed', i < 0);
+      break;
+    }
     case 'cid-rem':
       form.cids = form.cids.filter((x) => x.c !== el.dataset.c);
       $('#f-cids').innerHTML = cidChipsHTML();
@@ -1048,7 +1261,9 @@ document.addEventListener('click', (e) => {
     case 'excluir-assistido': excluirAssistido(); break;
 
     /* Evoluções */
-    case 'rep-turno': state.rep.turno = el.dataset.t; state.rep.sel = null; state.rep.texto = ''; render(); break;
+    case 'rep-turno': state.rep.turno = el.dataset.v; state.rep.sel = null; state.rep.texto = ''; render(); break;
+    case 'rep-freq': state.rep.freq = el.dataset.v; state.rep.sel = null; state.rep.texto = ''; render(); break;
+    case 'rep-modo': state.rep.modo = el.dataset.v; state.rep.texto = ''; render(); break;
     case 'rep-periodo': setPeriodo(el.dataset.p); render(); break;
     case 'rep-sel': {
       const id = el.dataset.id;
@@ -1087,7 +1302,7 @@ document.addEventListener('click', (e) => {
             : 'Apagar TODOS os assistidos, evoluções e configurações deste aparelho?') &&
           confirm('Esta ação não pode ser desfeita neste aparelho. Recomendamos exportar um backup antes. Confirmar?')) {
         Sync.desconectar();
-        db = defaults(); persist(); state.rep = { de: todayISO(), ate: todayISO(), turno: 'ambos', sel: null, texto: '' };
+        db = defaults(); persist(); state.rep = { de: todayISO(), ate: todayISO(), turno: 'ambos', freq: 'todos', modo: 'completo', sel: null, texto: '' };
         render(); toast('Dados apagados');
       }
       break;
@@ -1117,7 +1332,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   const t = e.target;
-  if (t.id === 'home-date' && t.value) { state.date = t.value; state.manual = true; render(); }
+  if (t.id === 'home-date' && t.value) { state.date = t.value; setManual(); render(); }
   else if (t.id === 'rep-de' && t.value) { state.rep.de = t.value; state.rep.sel = null; state.rep.texto = ''; render(); }
   else if (t.id === 'rep-ate' && t.value) { state.rep.ate = t.value; state.rep.sel = null; state.rep.texto = ''; render(); }
   else if (t.id === 'f-foto') processarFoto(t.files[0]);
@@ -1134,6 +1349,10 @@ document.addEventListener('submit', (e) => {
 
 // Enter no campo de CID adiciona o primeiro resultado
 document.addEventListener('keydown', (e) => {
+  if ((e.target.id === 'f-med-nome' || e.target.id === 'f-med-pos') && e.key === 'Enter') {
+    e.preventDefault();
+    adicionarMedicacao();
+  }
   if (e.target.id === 'f-cid' && e.key === 'Enter') {
     e.preventDefault();
     $('#f-cid-res [data-act="cid-add"]')?.click();
@@ -1187,6 +1406,23 @@ const Cid = {
     return inicio.concat(meio).slice(0, max);
   },
 };
+
+function medChipsHTML() {
+  if (!form || !form.medicacoes.length) return '';
+  return `<div class="cid-chips">${form.medicacoes.map((m, i) => `
+    <span class="cid-chip med-chip">${ic('pill', 16)}<span><b>${esc(m.nome)}</b>${m.posologia ? ` · ${esc(m.posologia)}` : ''}</span>
+      <button type="button" data-act="med-rem" data-i="${i}" aria-label="Remover ${esc(m.nome)}">${ic('x', 14, 2.6)}</button></span>`).join('')}</div>`;
+}
+function adicionarMedicacao() {
+  const n = $('#f-med-nome'), p = $('#f-med-pos');
+  const nome = n.value.trim().replace(/\s+/g, ' ');
+  if (!nome) { n.classList.add('invalid'); n.focus(); return; }
+  if (form.medicacoes.some((m) => normaliza(m.nome) === normaliza(nome))) { toast('Medicação já adicionada.'); return; }
+  form.medicacoes.push({ nome, posologia: p.value.trim().replace(/\s+/g, ' ') });
+  n.value = ''; p.value = ''; n.classList.remove('invalid');
+  $('#f-meds').innerHTML = medChipsHTML();
+  n.focus();
+}
 
 function cidChipsHTML() {
   if (!form || !form.cids.length) return '';
@@ -1508,14 +1744,19 @@ setInterval(() => { if (!document.hidden) Sync.sincronizar(); }, 60000);
 
 /* ===================== Detecção automática de turno ===================== */
 function tickTurno() {
-  if (state.manual) return;
   const d = todayISO(), t = turnoAgora();
+  // Uma escolha manual vale só dentro do turno em que foi feita: ao virar o turno
+  // oficial (12h) ou o dia, a Home volta a acompanhar o horário de Brasília.
+  if (state.manual) {
+    if (state.manualRef === d + '|' + t) return;
+    state.manual = false;
+  }
   if (d !== state.date || t !== state.turno) {
     state.date = d; state.turno = t;
     if (state.tab === 'home' && !$('#sheet-root').innerHTML) render();
   }
 }
-setInterval(tickTurno, 30000);
+setInterval(tickTurno, 20000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) tickTurno(); });
 
 // Sincroniza alterações feitas em outra aba
