@@ -7,7 +7,7 @@
 /* ---------------------------- Constantes ---------------------------- */
 const STORE_KEY = 'centrodiaevo:v1';
 const SYNC_KEY = 'centrodiaevo:sync';
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 
 const DIAS = [
   { v: 1, s: 'Seg', l: 'Segunda' },
@@ -1225,11 +1225,11 @@ async function importarBackup(file) {
   try {
     const d = JSON.parse(await file.text());
     if (!d || !Array.isArray(d.assistidos) || typeof d.evolucoes !== 'object') throw new Error('formato');
-    const msg = Sync.ativo()
-      ? 'Os registros do backup serão combinados com os dados da equipe (o mais recente de cada registro prevalece) e enviados à nuvem.'
-      : 'Os dados atuais deste aparelho serão substituídos.';
-    if (!confirm(`Importar backup com ${d.assistidos.length} assistidos e ${Object.keys(d.evolucoes).length} evoluções?\n\n${msg}`)) return;
-    db = Sync.ativo() ? mesclaDB(db, normalizaDB(d)) : normalizaDB(d);
+    const msg = 'Os registros do arquivo serão ADICIONADOS aos dados deste aparelho. Nada do que já existe será apagado' +
+      (Sync.ativo() ? ', e o resultado será enviado à nuvem da equipe.' : '.');
+    if (!confirm(`Importar arquivo com ${d.assistidos.length} assistidos e ${Object.keys(d.evolucoes).length} evoluções?\n\n${msg}`)) return;
+    // Sempre combina (nunca substitui): o mais recente de cada registro prevalece
+    db = mesclaDB(db, normalizaDB(d));
     save(); state.rep.sel = null; render();
     toast('Backup restaurado');
   } catch (e) { toast('Arquivo de backup inválido.'); }
