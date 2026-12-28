@@ -7,7 +7,7 @@
 /* ---------------------------- Constantes ---------------------------- */
 const STORE_KEY = 'centrodiaevo:v1';
 const SYNC_KEY = 'centrodiaevo:sync';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 const DIAS = [
   { v: 1, s: 'Seg', l: 'Segunda' },
@@ -519,7 +519,7 @@ function listaAssistidosHTML(lista) {
   if (!lista.length) return `<p class="muted small" style="text-align:center;padding:24px">Nenhum resultado para a busca.</p>`;
   return `<div class="card list">${lista.map((a) => {
     const id = idade(a.nascimento);
-    return `<button class="row" data-act="editar-assistido" data-id="${a.id}">
+    return `<button class="row" data-act="perfil-assistido" data-id="${a.id}">
       ${avatarHTML(a, 'sm')}
       <div class="row-main">
         <div class="row-title">${esc(a.nome)}</div>
@@ -533,6 +533,84 @@ function listaAssistidosHTML(lista) {
       <span class="chev">${ic('chevR', 18)}</span>
     </button>`;
   }).join('')}</div>`;
+}
+
+/* ---------- Perfil do assistido: histórico de atendimentos (somente leitura) ---------- */
+let perfil = null;
+const PERFIL_FILTROS = { todos: 'Todos', presente: 'Presenças', falta: 'Ausências', justificada: 'Justificadas' };
+const STATUS_DOC = { presente: 'Presença', falta: 'Ausência', justificada: 'Justificada' };
+
+function registrosDoAssistido(id) {
+  return Object.values(db.evolucoes).filter((x) => x.assistidoId === id).sort((a, b) => ordemRegistro(b, a));
+}
+function abrirPerfil(id) {
+  if (!getAssistido(id)) return;
+  perfil = { id, filtro: 'todos', chave: null, modo: 'resumido', texto: '' };
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <div class="sheet-head" id="perfil-head"></div>
+    <div class="sheet-body" id="perfil-body"></div>
+    <div class="sheet-foot" id="perfil-foot"></div>`);
+  renderPerfil();
+}
+function textoPerfil(r) { return perfil.modo === 'resumido' ? textoResumido(r) : blocoDetalhado([r]); }
+function renderPerfil() {
+  const body = $('#perfil-body');
+  if (!perfil || !body) return;
+  const a = getAssistido(perfil.id);
+  if (!a) { closeSheet(); return; }
+  const head = $('#perfil-head'), foot = $('#perfil-foot');
+  const fechar = `<button class="icon-btn" data-act="fechar" aria-label="Fechar">${ic('x', 20)}</button>`;
+  const r = perfil.chave ? db.evolucoes[perfil.chave] : null;
+  if (perfil.chave && !r) perfil.chave = null;
+
+  if (r) {
+    head.innerHTML = `<button class="icon-btn" data-act="perfil-voltar" aria-label="Voltar ao histórico">${ic('chevL', 20)}</button>
+      <div class="t"><h2>${esc(formatLong(r.date))}</h2><p>${esc(nomeCurto(a.nome))} · ${TURNOS[r.turno]} · <span class="tx-${r.status === 'presente' ? 'ok' : r.status === 'falta' ? 'bad' : 'warn'}">${STATUS[r.status]}</span></p></div>${fechar}`;
+    body.innerHTML = `
+      <div class="field"><span class="label">Tipo de evolução</span>
+        <div class="seg" role="group">${Object.entries({ resumido: 'Resumida', completo: 'Detalhada' }).map(([k, l]) =>
+          `<button data-act="perfil-modo" data-v="${k}" aria-pressed="${perfil.modo === k}">${l}</button>`).join('')}</div>
+        <p class="hint">${perfil.modo === 'resumido' ? 'Só atividades e comportamento, sem nome, data ou horário.' : 'Texto extenso, com data e comparação com os últimos 30 dias.'}</p></div>
+      <textarea class="textarea report-out${perfil.modo === 'resumido' ? ' report-short' : ''}" id="perfil-texto" aria-label="Texto da evolução (editável)">${esc(perfil.texto)}</textarea>
+      <p class="hint">Você pode ajustar o texto antes de copiar. Isso não altera o registro salvo.</p>`;
+    foot.innerHTML = `<button class="btn btn-soft" data-act="perfil-share">${ic('share', 18)}Compartilhar</button>
+      <button class="btn btn-primary" data-act="perfil-copiar" id="perfil-copiar">${ic('copy', 16)}Copiar</button>`;
+    return;
+  }
+
+  const regs = registrosDoAssistido(a.id);
+  const cont = { todos: regs.length, presente: 0, falta: 0, justificada: 0 };
+  regs.forEach((x) => { if (cont[x.status] !== undefined) cont[x.status]++; });
+  const lista = perfil.filtro === 'todos' ? regs : regs.filter((x) => x.status === perfil.filtro);
+  const id = idade(a.nascimento);
+  head.innerHTML = `${avatarHTML(a, 'sm')}<div class="t"><h2>${esc(a.nome)}</h2>
+    <p>${[id !== null ? `${id} anos` : '', `${TURNOS[a.turno] || ''} (${HORARIOS[a.turno] || ''})`].filter(Boolean).join(' · ')}</p></div>${fechar}`;
+
+  const meses = [];
+  for (const x of lista) {
+    const k = x.date.slice(0, 7);
+    if (!meses.length || meses[meses.length - 1].k !== k) meses.push({ k, itens: [] });
+    meses[meses.length - 1].itens.push(x);
+  }
+  body.innerHTML = `
+    ${(a.cids || []).length ? `<p class="perfil-cid">${a.cids.map((c) => `<span class="cid-chip"><b>${esc(c.c)}</b> ${esc(c.d)}</span>`).join('')}</p>` : ''}
+    <div class="seg seg-2l perfil-filtros" role="group" aria-label="Filtrar atendimentos">${Object.entries(PERFIL_FILTROS).map(([k, l]) =>
+      `<button class="pf-${k}" data-act="perfil-filtro" data-v="${k}" aria-pressed="${perfil.filtro === k}"><b>${cont[k]}</b><small>${l}</small></button>`).join('')}</div>
+    <p class="hint">Toque em um documento para gerar a evolução daquele dia.</p>
+    ${lista.length ? meses.map((m) => {
+      const [y, mm] = m.k.split('-').map(Number);
+      return `<h4 class="doc-mes">${MESES[mm - 1]} de ${y}</h4>
+      <div class="doc-grid">${m.itens.map((x) => `
+        <button class="doc doc-${x.status}" data-act="perfil-doc" data-k="${esc(evoKey(x.date, x.turno, x.assistidoId))}"
+          aria-label="${esc(`${STATUS_DOC[x.status] || ''} em ${formatBR(x.date)}, ${TURNOS[x.turno]}`)}">
+          <span class="doc-ic">${ic('file', 20)}</span>
+          <span class="d1">${formatBR(x.date).slice(0, 5)}</span>
+          <span class="d2">${DIA_NOMES[weekday(x.date)].slice(0, 3)} · ${x.turno === 'manha' ? 'Manhã' : 'Tarde'}</span>
+          <span class="d3">${STATUS_DOC[x.status] || ''}</span>
+        </button>`).join('')}</div>`;
+    }).join('') : `<p class="muted small" style="text-align:center;padding:28px 12px">${regs.length ? 'Nenhum atendimento com esse filtro.' : 'Ainda não há atendimentos registrados para este assistido.'}</p>`}`;
+  foot.innerHTML = `<button class="btn btn-soft btn-block" data-act="editar-assistido" data-id="${a.id}">${ic('settings', 18)}Editar cadastro</button>`;
 }
 
 let form = null;
@@ -732,8 +810,8 @@ function viewEvolucoes() {
       <div class="field"><span class="label">Frequência</span>${seg('rep-freq', 'freq', FREQ)}</div>
       <div class="field"><span class="label">Tipo de evolução</span>${seg('rep-modo', 'modo', { completo: 'Detalhada', resumido: 'Resumida' })}
         <p class="hint">${r.modo === 'completo'
-          ? 'Inclui CIDs, medicações, comparação com os últimos 30 dias e síntese do período.'
-          : 'Um parágrafo curto por atendimento.'}</p></div>
+          ? 'Texto extenso com data, descrevendo o atendimento, as atividades, o comportamento e a comparação com os últimos 30 dias.'
+          : 'Texto enxuto, só atividades e comportamento — sem nome, data ou horário, pronto para colar no prontuário.'}</p></div>
     </div>
 
     <h3 class="section-title">Assistidos com registro no período</h3>
@@ -758,11 +836,19 @@ function viewEvolucoes() {
 
     ${r.texto ? `
       <h3 class="section-title">Texto gerado</h3>
+      ${r.itens && r.itens.length > 1 ? `<div class="res-list">${r.itens.map((it, i) => `
+        <div class="card card-pad res-item">
+          <div class="res-head"><span class="res-rot">${esc(it.rotulo)}</span>
+            <button class="btn btn-soft btn-sm" data-act="rep-copiar-item" data-i="${i}">${ic('copy', 16)}Copiar</button></div>
+          <textarea class="textarea res-texto" data-item="${i}" aria-label="Evolução de ${esc(it.rotulo)}">${esc(it.texto)}</textarea>
+        </div>`).join('')}
+        <p class="hint">O nome e a data acima aparecem só aqui para você se orientar — não entram no texto copiado.</p>
+      </div>` : ''}
       <div class="card card-pad" id="rep-out-card">
-        <textarea class="textarea report-out" id="rep-texto" aria-label="Texto da evolução (editável)">${esc(r.texto)}</textarea>
-        <p class="hint">Você pode ajustar o texto antes de copiar ou exportar. O texto gerado não altera os registros salvos.</p>
+        ${r.itens && r.itens.length > 1 ? '' : `<textarea class="textarea report-out${r.itens ? ' report-short' : ''}" id="rep-texto" aria-label="Texto da evolução (editável)">${esc(r.texto)}</textarea>
+        <p class="hint">Você pode ajustar o texto antes de copiar ou exportar. O texto gerado não altera os registros salvos.</p>`}
         <div class="actions">
-          <button class="btn btn-primary" data-act="rep-copiar" id="btn-copiar">${ic('copy', 18)}Copiar texto</button>
+          <button class="btn btn-primary" data-act="rep-copiar" id="btn-copiar">${ic('copy', 18)}${r.itens && r.itens.length > 1 ? 'Copiar todos' : 'Copiar texto'}</button>
           <button class="btn btn-soft" data-act="rep-share">${ic('share', 18)}Compartilhar</button>
           <button class="btn btn-ghost" data-act="rep-txt">${ic('download', 18)}Baixar TXT</button>
           <button class="btn btn-ghost" data-act="rep-pdf">${ic('printer', 18)}Gerar PDF</button>
@@ -774,29 +860,32 @@ const ORDEM_TURNO = { manha: 0, tarde: 1 };
 const ordemRegistro = (a, b) => a.date.localeCompare(b.date) || ORDEM_TURNO[a.turno] - ORDEM_TURNO[b.turno];
 const capitaliza = (t) => (t ? t[0].toUpperCase() + t.slice(1) : t);
 
-/* ---------- Evolução resumida (formato original) ---------- */
-function gerarTextoRegistro(r) {
-  const cab = `${nomeDoRegistro(r)} - ${formatBR(r.date)} (${TURNOS[r.turno]})`;
-  const partes = [];
+/* ---------- Evolução resumida: enxuta, sem nome, data ou horário ---------- */
+function frasesAtividades(r) {
+  const part = (r.atividades || []).map((a) => a.nome);
+  const eng = (r.atividades || []).filter((a) => a.nivel === 'engajou').map((a) => a.nome);
+  if (!part.length) return 'Não participou das atividades propostas.';
+  if (eng.length === part.length) return `Participou ${part.length > 1 ? 'das atividades' : 'da atividade'} de ${listaPt(part)}, com engajamento ativo.`;
+  if (eng.length) return `Participou das atividades de ${listaPt(part)}, com engajamento ativo em ${listaPt(eng)}.`;
+  return `Participou ${part.length > 1 ? 'das atividades' : 'da atividade'} de ${listaPt(part)}.`;
+}
+function textoResumido(r) {
+  const f = [];
   if (r.status === 'presente') {
-    partes.push('Compareceu ao atendimento.');
-    if (r.marcadores.length) partes.push(`Apresentou ${listaPt(r.marcadores.map(lowerFirst))}.`);
-    if (r.atividades.length) {
-      const nomes = r.atividades.map((x) => (x.nivel === 'engajou' ? `${x.nome} (engajamento ativo)` : x.nome));
-      partes.push(`Participou/engajou nas seguintes atividades: ${listaPt(nomes)}.`);
-    } else {
-      partes.push('Não participou das atividades propostas.');
-    }
+    f.push(frasesAtividades(r));
+    f.push((r.marcadores || []).length
+      ? `Apresentou ${listaPt(r.marcadores.map(lowerFirst))}.`
+      : 'Sem alterações de comportamento.');
   } else if (r.status === 'justificada') {
-    partes.push(`Falta justificada. Motivo: ${finalizaFrase(r.justificativa)}`);
+    f.push(`Não compareceu. Falta justificada: ${finalizaFrase(lowerFirst(r.justificativa))}`);
   } else {
-    partes.push('Não compareceu ao atendimento (falta não justificada).');
+    f.push('Não compareceu ao atendimento.');
   }
-  if (r.obs) partes.push(`Observações: ${finalizaFrase(r.obs)}`);
-  return `${cab}: ${partes.join(' ')}`;
+  if (r.obs) f.push(finalizaFrase(capitaliza(r.obs.trim())));
+  return f.join(' ');
 }
 
-/* ---------- Evolução detalhada ---------- */
+/* ---------- Evolução detalhada: narrativa extensa do atendimento ---------- */
 const JANELA_DIAS = 30;
 
 /** Atendimentos do mesmo assistido nos 30 dias ANTERIORES ao registro (somente leitura). */
@@ -826,100 +915,101 @@ function estatisticas(regs) {
 const nDe = (n, total) => `${n} de ${plural(total, 'atendimento', 'atendimentos')}`;
 const ordenaContagem = (map) => [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'pt-BR'));
 
-function textoComparativo(r, hist) {
-  if (!hist.length) return 'Sem atendimentos registrados nos 30 dias anteriores para comparação.';
+function narrativaDetalhada(r) {
+  const turno = TURNOS[r.turno].toLowerCase();
+  const hist = historicoAnterior(r);
   const h = estatisticas(hist);
-  const frases = [];
-  const aus = h.falta + h.just;
-  const detAus = !h.just ? '' : h.just === aus ? (aus === 1 ? ', justificada' : ', todas justificadas') : `, ${h.just} justificada${h.just > 1 ? 's' : ''}`;
-  frases.push(h.pres
-    ? `Nos 30 dias anteriores, compareceu a ${nDe(h.pres, h.total)} registrados` + (aus ? ` (${plural(aus, 'ausência', 'ausências')}${detAus}).` : ', sem ausências.')
-    : `Nos 30 dias anteriores, não compareceu a nenhum dos ${plural(h.total, 'atendimento registrado', 'atendimentos registrados')}${detAus ? ` (${detAus.slice(2)})` : ''}.`);
+  const par = [];
 
-  if (r.status === 'presente' && h.pres) {
+  if (r.status === 'presente') {
+    // Atividades
+    const ativ = r.atividades || [];
+    const eng = ativ.filter((a) => a.nivel === 'engajou').map((a) => a.nome);
+    const part = ativ.filter((a) => a.nivel !== 'engajou').map((a) => a.nome);
+    const fa = [`Compareceu ao atendimento no turno da ${turno}.`];
+    if (!ativ.length) {
+      fa.push('Durante o turno, não participou das atividades propostas pela equipe.');
+      if (h.ativ.size) fa.push('Nos atendimentos anteriores havia participação em atividades, o que torna esta recusa uma diferença em relação ao seu padrão recente.');
+    } else {
+      fa.push(`Ao longo do turno, participou ${ativ.length > 1 ? `de ${ativ.length} atividades` : 'de uma atividade'}.`);
+      if (eng.length) fa.push(`${eng.length > 1 ? `Nas atividades de ${listaPt(eng)}` : `Na atividade de ${eng[0]}`}, demonstrou engajamento ativo, envolvendo-se e interagindo com ${eng.length > 1 ? 'as propostas' : 'a proposta'} apresentada${eng.length > 1 ? 's' : ''}.`);
+      if (part.length) fa.push(`${part.length > 1 ? `Nas atividades de ${listaPt(part)}` : `Em ${part[0]}`}, participou ${part.length > 1 ? 'das propostas' : 'da proposta'}, sem registro de engajamento ativo.`);
+      const engNovo = eng.filter((a) => !(h.ativ.get(a) && h.ativ.get(a).eng));
+      if (hist.length && engNovo.length) fa.push(`O engajamento ativo em ${listaPt(engNovo)} não havia sido registrado nos atendimentos dos 30 dias anteriores.`);
+      const engAnt = ordenaContagem(new Map([...h.ativ].map(([k, v]) => [k, v.eng]))).filter(([k, n]) => n >= 2 && !eng.includes(k));
+      if (engAnt.length) fa.push(`Costuma apresentar engajamento ativo em ${listaPt(engAnt.slice(0, 3).map(([a]) => a))}, ${engAnt.length > 1 ? 'atividades em que' : 'atividade em que'} neste dia não houve engajamento registrado.`);
+    }
+    par.push(fa.join(' '));
+
+    // Comportamento
     const hoje = r.marcadores || [];
-    const rec = hoje.filter((m) => h.marc.get(m));
-    const novos = hoje.filter((m) => !h.marc.get(m));
-    const sumidos = ordenaContagem(h.marc).filter(([m, n]) => !hoje.includes(m) && n >= 2 && n / h.pres >= 0.3);
-    if (rec.length) frases.push(`${capitaliza(listaPt(rec.map((m) => `${lowerFirst(m)} (${nDe(h.marc.get(m), h.pres)} com presença)`)))} já ${rec.length > 1 ? 'constavam' : 'constava'} nos registros anteriores, indicando padrão recorrente.`);
-    if (novos.length) frases.push(`${capitaliza(listaPt(novos.map(lowerFirst)))} não ${novos.length > 1 ? 'constavam' : 'constava'} nos registros do período, configurando alteração em relação ao padrão observado.`);
-    if (sumidos.length) frases.push(`Neste atendimento não houve registro de ${listaPt(sumidos.map(([m, n]) => `${lowerFirst(m)} (presente em ${nDe(n, h.pres)})`))}.`);
-    if (!hoje.length && !h.marc.size) frases.push('Mantém ausência de alterações comportamentais entre os marcadores avaliados.');
+    const fc = [];
+    if (hoje.length) {
+      fc.push(`Quanto ao comportamento, apresentou ${listaPt(hoje.map(lowerFirst))} durante o atendimento.`);
+      if (h.pres) {
+        const rec = hoje.filter((m) => h.marc.get(m));
+        const novos = hoje.filter((m) => !h.marc.get(m));
+        rec.forEach((m) => fc.push(`Há registro de ${lowerFirst(m)} em ${h.marc.get(m)} dos ${plural(h.pres, 'atendimento anterior', 'atendimentos anteriores')} com presença nos últimos 30 dias, o que indica um padrão recorrente.`));
+        if (novos.length) fc.push(`Não havia registro de ${listaPt(novos.map(lowerFirst))} nos atendimentos dos 30 dias anteriores, o que representa uma alteração em relação ao padrão observado.`);
+      }
+    } else {
+      fc.push('Quanto ao comportamento, não apresentou alterações entre os marcadores avaliados ao longo do atendimento.');
+    }
+    if (h.pres) {
+      const sumidos = ordenaContagem(h.marc).filter(([m, n]) => !hoje.includes(m) && n >= 2 && n / h.pres >= 0.3);
+      if (sumidos.length) fc.push(`Neste dia não houve registro de ${listaPt(sumidos.map(([m]) => lowerFirst(m)))}, observado${sumidos.length > 1 ? 's' : ''} com frequência nos atendimentos recentes.`);
+    }
+    par.push(fc.join(' '));
 
-    const engAnt = ordenaContagem(new Map([...h.ativ].map(([k, v]) => [k, v.eng]))).filter(([, n]) => n > 0);
-    const engHoje = (r.atividades || []).filter((a) => a.nivel === 'engajou').map((a) => a.nome);
-    const engNovo = engHoje.filter((a) => !(h.ativ.get(a) && h.ativ.get(a).eng));
-    if (engAnt.length) frases.push(`Historicamente, apresenta maior engajamento ativo em ${listaPt(engAnt.slice(0, 3).map(([a, n]) => `${a} (${n}x)`))}.`);
-    if (engNovo.length) frases.push(`Demonstrou engajamento ativo inédito no período em ${listaPt(engNovo)}.`);
-    if (!(r.atividades || []).length && h.ativ.size) frases.push('A não participação nas atividades difere do observado nos atendimentos anteriores.');
+    const fm = [];
+    if ((r.medicacoes || []).length) fm.push(`Recebeu no Centro Dia a medicação prescrita: ${listaPt(r.medicacoes)}.`);
+    if (r.obs) fm.push(`Observações da equipe: ${finalizaFrase(r.obs.trim())}`);
+    if (fm.length) par.push(fm.join(' '));
+  } else {
+    const f = [r.status === 'justificada'
+      ? `Não compareceu ao atendimento no turno da ${turno}. Falta justificada; motivo informado: ${finalizaFrase(lowerFirst(r.justificativa))}`
+      : `Não compareceu ao atendimento no turno da ${turno}, sem justificativa registrada.`];
+    const n = h.falta + h.just + 1;
+    if (n > 1) f.push(`Trata-se da ${n}ª ausência nos últimos 30 dias.`);
+    if (n >= 3) f.push('Sugere-se contato com a família/responsáveis para acompanhamento da frequência.');
+    if (r.obs) f.push(`Observações da equipe: ${finalizaFrase(r.obs.trim())}`);
+    par.push(f.join(' '));
+  }
 
-    if (h.medRegs) frases.push(`Medicação administrada no Centro Dia em ${nDe(h.medAdm, h.medRegs)} com registro de medicação.`);
+  if (hist.length && r.status === 'presente') {
+    const aus = h.falta + h.just;
+    par.push(h.pres
+      ? `Nos últimos 30 dias, esteve presente em ${nDe(h.pres, h.total)} registrados${aus ? ` (${plural(aus, 'ausência', 'ausências')})` : ', sem ausências'}.`
+      : `Nos 30 dias anteriores, não havia comparecido a nenhum dos ${plural(h.total, 'atendimento registrado', 'atendimentos registrados')}.`);
   }
-  if (r.status !== 'presente') {
-    const n = aus + 1;
-    frases.push(`Trata-se da ${n}ª ausência nos últimos 30 dias.`);
-    if (n >= 3) frases.push('Sugere-se contato com a família/responsáveis para acompanhamento da frequência.');
-  }
-  return frases.join(' ');
+  return par.join('\n');
 }
 
-function textoAtendimento(r) {
-  const turno = `${TURNOS[r.turno].toLowerCase()}`;
-  const f = [];
-  if (r.status === 'presente') {
-    f.push(`Compareceu ao atendimento do turno da ${turno}.`);
-    f.push(r.marcadores.length
-      ? `Durante o atendimento, apresentou ${listaPt(r.marcadores.map(lowerFirst))}.`
-      : 'Não foram registradas alterações entre os marcadores comportamentais avaliados.');
-    const part = r.atividades.map((a) => a.nome);
-    const eng = r.atividades.filter((a) => a.nivel === 'engajou').map((a) => a.nome);
-    if (!part.length) f.push('Não participou das atividades propostas.');
-    else if (eng.length === part.length) f.push(`Participou das atividades de ${listaPt(part)}, com engajamento ativo em ${eng.length > 1 ? 'todas' : 'toda a proposta'}.`);
-    else if (eng.length) f.push(`Participou das atividades de ${listaPt(part)}, demonstrando engajamento ativo em ${listaPt(eng)}.`);
-    else f.push(`Participou das atividades de ${listaPt(part)}.`);
-    if ((r.medicacoes || []).length) f.push(`Recebeu no Centro Dia a medicação prescrita: ${listaPt(r.medicacoes)}.`);
-  } else if (r.status === 'justificada') {
-    f.push(`Não compareceu ao atendimento do turno da ${turno}. Falta justificada — motivo: ${finalizaFrase(lowerFirst(r.justificativa))}`);
-  } else {
-    f.push(`Não compareceu ao atendimento do turno da ${turno}, sem justificativa registrada.`);
-  }
-  if (r.obs) f.push(`Observações: ${finalizaFrase(r.obs)}`);
-  return f.join(' ');
+function cabecalhoData(r) {
+  return `${formatBR(r.date)} (${DIA_NOMES[weekday(r.date)].toLowerCase()}) – Turno da ${TURNOS[r.turno].toLowerCase()}`;
 }
 
 function blocoDetalhado(lista) {
   const r0 = lista[0];
   const a = getAssistido(r0.assistidoId);
-  const linhas = [nomeDoRegistro(r0).toUpperCase()];
   const id = a ? idade(a.nascimento) : null;
-  if (id !== null) linhas.push(`Idade: ${id} anos · Turno: ${TURNOS[a.turno]} (${HORARIOS[a.turno]})`);
-  if (a && a.cids && a.cids.length) linhas.push(`Diagnósticos: ${a.cids.map((c) => `${c.c} – ${c.d}${c.f && c.f !== 'CID-10' ? ` (${c.f})` : ''}`).join('; ')}.`);
-  if (a && a.medicacoes && a.medicacoes.length) linhas.push(`Medicações em uso: ${a.medicacoes.map((m) => m.nome + (m.posologia ? ` (${m.posologia})` : '')).join('; ')}.`);
-  if (a && a.obs) linhas.push(`Observações do cadastro: ${finalizaFrase(a.obs)}`);
+  const cab = [nomeDoRegistro(r0).toUpperCase() + (id !== null ? ` — ${id} anos` : '')];
+  if (a && a.cids && a.cids.length) cab.push(`Diagnóstico: ${a.cids.map((c) => `${c.c} (${c.d})`).join('; ')}`);
+  if (a && a.medicacoes && a.medicacoes.length) cab.push(`Medicações em uso: ${a.medicacoes.map((m) => m.nome + (m.posologia ? ` – ${m.posologia}` : '')).join('; ')}`);
 
-  const partes = [linhas.join('\n')];
-  for (const r of lista) {
-    partes.push(`${formatBR(r.date)} · ${TURNOS[r.turno]} (${HORARIOS[r.turno]})\n` +
-      `Evolução: ${textoAtendimento(r)}\n` +
-      `Comparativo: ${textoComparativo(r, historicoAnterior(r))}`);
-  }
+  const partes = [cab.join('\n')];
+  for (const r of lista) partes.push(`${cabecalhoData(r)}\n${narrativaDetalhada(r)}`);
+
   if (lista.length > 1) {
     const st = estatisticas(lista);
-    const s = [`${plural(st.total, 'atendimento registrado', 'atendimentos registrados')}: ${plural(st.pres, 'presença', 'presenças')}` +
-      (st.falta + st.just ? `, ${plural(st.falta + st.just, 'ausência', 'ausências')}${st.just ? ` (${st.just} justificada${st.just > 1 ? 's' : ''})` : ''}` : '') + '.'];
+    const aus = st.falta + st.just;
+    const s = [`No período, foram registrados ${plural(st.total, 'atendimento', 'atendimentos')}, com ${plural(st.pres, 'presença', 'presenças')}${aus ? ` e ${plural(aus, 'ausência', 'ausências')}${st.just ? ` (${st.just} justificada${st.just > 1 ? 's' : ''})` : ''}` : ''}.`];
     const mf = ordenaContagem(st.marc);
-    if (mf.length) s.push(`Marcadores mais frequentes: ${listaPt(mf.slice(0, 4).map(([m, n]) => `${lowerFirst(m)} (${n}x)`))}.`);
+    if (mf.length) s.push(`Os comportamentos mais observados foram ${listaPt(mf.slice(0, 4).map(([m, n]) => `${lowerFirst(m)} (${n}x)`))}.`);
+    else if (st.pres) s.push('Não houve alterações entre os marcadores comportamentais avaliados.');
     const af = [...st.ativ].sort((x, y) => (y[1].part + y[1].eng) - (x[1].part + x[1].eng));
-    if (af.length) s.push(`Atividades com maior participação: ${listaPt(af.slice(0, 4).map(([n, v]) => `${n} (${v.part + v.eng}x${v.eng ? `, ${v.eng} com engajamento ativo` : ''})`))}.`);
-    if (st.medRegs) s.push(`Medicação administrada no Centro Dia em ${nDe(st.medAdm, st.medRegs)} com registro.`);
+    if (af.length) s.push(`Teve maior participação em ${listaPt(af.slice(0, 4).map(([n, v]) => `${n} (${v.part + v.eng}x${v.eng ? `, ${v.eng} com engajamento ativo` : ''})`))}.`);
     partes.push(`Síntese do período: ${s.join(' ')}`);
-  }
-  if (a && ((a.cids && a.cids.length) || (a.medicacoes && a.medicacoes.length))) {
-    partes.push(`Nota: evolução elaborada considerando ${listaPt([
-      a.cids && a.cids.length ? `o quadro diagnóstico registrado (${a.cids.map((c) => c.c).join(', ')})` : '',
-      a.medicacoes && a.medicacoes.length ? 'as medicações em uso' : '',
-      'o histórico de comportamento e frequência dos últimos 30 dias',
-    ].filter(Boolean))}. Os achados devem ser interpretados pela equipe técnica responsável.`);
   }
   return partes.join('\n\n');
 }
@@ -933,20 +1023,40 @@ function gerarRelatorio() {
   const listas = [...grupos.values()]
     .sort((a, b) => nomeDoRegistro(a[0]).localeCompare(nomeDoRegistro(b[0]), 'pt-BR'))
     .map((lst) => lst.sort(ordemRegistro));
-  const blocos = r.modo === 'resumido'
-    ? listas.map((lst) => lst.map(gerarTextoRegistro).join('\n\n'))
-    : listas.map(blocoDetalhado);
 
-  const [ini, fim] = intervaloRep();
-  const periodo = ini === fim ? formatBR(ini) : `${formatBR(ini)} a ${formatBR(fim)}`;
-  const turnoTxt = r.turno === 'ambos' ? 'Manhã e Tarde' : `${TURNOS[r.turno]} (${HORARIOS[r.turno]})`;
-  const titulo = r.modo === 'resumido' ? 'EVOLUÇÕES DIÁRIAS — CENTRO DIA' : 'EVOLUÇÕES DETALHADAS — CENTRO DIA';
-  const cab = `${titulo}\nPeríodo: ${periodo} · Turno: ${turnoTxt} · Frequência: ${FREQ[r.freq]}\n${'─'.repeat(32)}`;
-  r.texto = `${cab}\n\n${blocos.join('\n\n' + '─'.repeat(32) + '\n\n')}\n`;
+  if (r.modo === 'resumido') {
+    // Um texto curto por atendimento. O rótulo aparece só na tela, nunca no texto copiado.
+    r.itens = listas.flat().map((x) => ({ rotulo: `${nomeDoRegistro(x)} · ${formatShort(x.date)} · ${TURNOS[x.turno]}`, texto: textoResumido(x) }));
+    r.texto = r.itens.map((i) => i.texto).join('\n\n');
+  } else {
+    r.itens = null;
+    const [ini, fim] = intervaloRep();
+    const periodo = ini === fim ? formatBR(ini) : `${formatBR(ini)} a ${formatBR(fim)}`;
+    r.texto = `EVOLUÇÕES — CENTRO DIA\nPeríodo: ${periodo}\n\n${listas.map(blocoDetalhado).join('\n\n' + '─'.repeat(32) + '\n\n')}\n`;
+  }
   render();
   setTimeout(() => $('#rep-out-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
 }
-function textoAtual() { const t = $('#rep-texto'); return t ? t.value : state.rep.texto; }
+function textoAtual() {
+  const t = $('#rep-texto');
+  if (t) return t.value;
+  if (state.rep.itens && state.rep.itens.length > 1) return state.rep.itens.map((i) => i.texto.trim()).join('\n\n');
+  return state.rep.texto;
+}
+async function copiarTexto(txt, btn, rotulo) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(txt); ok = true; } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = txt; ta.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(ta);
+    ta.select(); try { ok = document.execCommand('copy'); } catch (_) {} ta.remove();
+  }
+  if (ok && btn) {
+    btn.classList.add('is-done');
+    btn.innerHTML = `${ic('check', 16, 2.6)}Copiado!`;
+    setTimeout(() => { if (btn.isConnected) { btn.classList.remove('is-done'); btn.innerHTML = `${ic('copy', 16)}${rotulo}`; } }, 2000);
+  } else if (!ok) toast('Não foi possível copiar automaticamente.');
+  return ok;
+}
 function nomeArquivo(ext) {
   const r = state.rep;
   const ini = r.de <= r.ate ? r.de : r.ate, fim = r.de <= r.ate ? r.ate : r.de;
@@ -954,18 +1064,8 @@ function nomeArquivo(ext) {
 }
 
 async function copiar() {
-  const txt = textoAtual();
-  let ok = false;
-  try { await navigator.clipboard.writeText(txt); ok = true; } catch (e) {
-    const ta = $('#rep-texto');
-    if (ta) { ta.select(); ok = document.execCommand('copy'); ta.setSelectionRange(0, 0); }
-  }
-  const b = $('#btn-copiar');
-  if (ok && b) {
-    b.classList.add('is-done');
-    b.innerHTML = `${ic('check', 18, 2.6)}Copiado!`;
-    setTimeout(() => { if (b.isConnected) { b.classList.remove('is-done'); b.innerHTML = `${ic('copy', 18)}Copiar texto`; } }, 2000);
-  } else if (!ok) toast('Não foi possível copiar automaticamente.');
+  const multi = state.rep.itens && state.rep.itens.length > 1;
+  return copiarTexto(textoAtual(), $('#btn-copiar'), multi ? 'Copiar todos' : 'Copiar texto');
 }
 async function compartilhar() {
   const txt = textoAtual();
@@ -989,13 +1089,14 @@ function exportarTXT() { baixar('﻿' + textoAtual(), nomeArquivo('txt'), 'text/
 function exportarPDF() {
   const txt = textoAtual();
   const linhas = txt.split('\n');
-  const [titulo, sub] = [linhas[0] || '', linhas[1] || ''];
-  const corpo = linhas.slice(3).join('\n').trim();
+  const comCab = /^EVOLUÇÕES/.test(linhas[0] || '');
+  const [titulo, sub] = comCab ? [linhas[0], linhas[1] || ''] : ['Evoluções — Centro Dia', ''];
+  const corpo = (comCab ? linhas.slice(2) : linhas).join('\n').trim();
   // Formata uma linha: cabeçalho do formato resumido, data/turno ou "Rótulo:" em negrito
   const linhaHTML = (l) => {
     let m = l.match(/^(.+? - \d{2}\/\d{2}\/\d{4} \([^)]+\)):\s?(.*)$/);
     if (m) return `<strong>${esc(m[1])}:</strong> ${esc(m[2])}`;
-    if (/^\d{2}\/\d{2}\/\d{4} · /.test(l)) return `<span class="dt">${esc(l)}</span>`;
+    if (/^\d{2}\/\d{2}\/\d{4} \(/.test(l)) return `<span class="dt">${esc(l)}</span>`;
     m = l.match(/^([A-ZÀ-Úa-zà-ú][^:]{1,34}):\s(.*)$/);
     if (m) return `<strong>${esc(m[1])}:</strong> ${esc(m[2])}`;
     return esc(l);
@@ -1004,7 +1105,8 @@ function exportarPDF() {
     const t = p.trim();
     if (/^─+$/.test(t)) return '<hr>';
     const ls = t.split('\n');
-    if (ls[0] === ls[0].toUpperCase() && /[A-ZÀ-Ú]/.test(ls[0]) && !/[:·]/.test(ls[0])) {
+    const nomeL = ls[0].split(' — ')[0];
+    if (nomeL === nomeL.toUpperCase() && /[A-ZÀ-Ú]/.test(nomeL) && !/[:·]/.test(ls[0])) {
       return `<h2>${esc(ls[0])}</h2>${ls.length > 1 ? `<p class="cad">${ls.slice(1).map(linhaHTML).join('<br>')}</p>` : ''}`;
     }
     return `<p>${ls.map(linhaHTML).join('<br>')}</p>`;
@@ -1136,16 +1238,17 @@ async function importarBackup(file) {
 /* ============================== Sheet ============================== */
 let lastFocus = null;
 function openSheet(inner) {
-  lastFocus = document.activeElement;
+  const jaAberto = !!$('#sheet-root').innerHTML;
+  if (!jaAberto) lastFocus = document.activeElement;
   $('#sheet-root').innerHTML = `<div class="sheet-backdrop" data-act="backdrop"><div class="sheet" role="dialog" aria-modal="true">${inner}</div></div>`;
   document.body.style.overflow = 'hidden';
-  history.pushState({ sheet: true }, '');
+  if (!jaAberto) history.pushState({ sheet: true }, '');
 }
 function closeSheet(fromPop) {
   if (!$('#sheet-root').innerHTML) return;
   $('#sheet-root').innerHTML = '';
   document.body.style.overflow = '';
-  draft = null; form = null;
+  draft = null; form = null; perfil = null;
   if (!fromPop && history.state && history.state.sheet) history.back();
   lastFocus?.focus?.({ preventScroll: true });
 }
@@ -1206,6 +1309,30 @@ document.addEventListener('click', (e) => {
     /* Assistidos */
     case 'novo-assistido': abrirFormAssistido(null); break;
     case 'editar-assistido': abrirFormAssistido(el.dataset.id); break;
+    case 'perfil-assistido': abrirPerfil(el.dataset.id); break;
+    case 'perfil-filtro': perfil.filtro = el.dataset.v; renderPerfil(); break;
+    case 'perfil-doc': {
+      const r = db.evolucoes[el.dataset.k];
+      if (!r) break;
+      perfil.chave = el.dataset.k; perfil.texto = textoPerfil(r); renderPerfil();
+      $('#perfil-body').scrollTop = 0;
+      break;
+    }
+    case 'perfil-voltar': perfil.chave = null; renderPerfil(); break;
+    case 'perfil-modo': {
+      perfil.modo = el.dataset.v;
+      const r = db.evolucoes[perfil.chave];
+      if (r) perfil.texto = textoPerfil(r);
+      renderPerfil();
+      break;
+    }
+    case 'perfil-copiar': copiarTexto(($('#perfil-texto')?.value || perfil.texto).trim(), el, 'Copiar'); break;
+    case 'perfil-share': {
+      const txt = ($('#perfil-texto')?.value || perfil.texto).trim();
+      if (navigator.share) navigator.share({ title: 'Evolução — Centro Dia', text: txt }).catch((e) => { if (e.name !== 'AbortError') toast('Não foi possível compartilhar.'); });
+      else copiarTexto(txt, $('#perfil-copiar'), 'Copiar').then((ok) => ok && toast('Compartilhamento indisponível — texto copiado.'));
+      break;
+    }
     case 'f-dia': {
       const v = Number(el.dataset.v);
       form.dias = form.dias.includes(v) ? form.dias.filter((x) => x !== v) : [...form.dias, v];
@@ -1280,6 +1407,7 @@ document.addEventListener('click', (e) => {
     }
     case 'rep-gerar': gerarRelatorio(); break;
     case 'rep-copiar': copiar(); break;
+    case 'rep-copiar-item': { const it = state.rep.itens[Number(el.dataset.i)]; if (it) copiarTexto(it.texto.trim(), el, 'Copiar'); break; }
     case 'rep-share': compartilhar(); break;
     case 'rep-txt': exportarTXT(); break;
     case 'rep-pdf': exportarPDF(); break;
@@ -1327,6 +1455,10 @@ document.addEventListener('input', (e) => {
     cidBuscar(t.value);
   } else if (t.id === 'rep-texto') {
     state.rep.texto = t.value;
+  } else if (t.dataset.item !== undefined && state.rep.itens) {
+    state.rep.itens[Number(t.dataset.item)].texto = t.value;
+  } else if (t.id === 'perfil-texto' && perfil) {
+    perfil.texto = t.value;
   }
 });
 
@@ -1680,6 +1812,7 @@ function aplicarDadosRemotos() {
   const digitando = foco && $('#view').contains(foco) && /^(INPUT|TEXTAREA)$/.test(foco.tagName);
   if (digitando) { foco.addEventListener('blur', () => render(), { once: true }); return; }
   render();
+  if (perfil && !perfil.chave) renderPerfil();
 }
 
 function tempoRelativo(iso) {
